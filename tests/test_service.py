@@ -21,6 +21,10 @@ def _load_claims() -> dict:
     return json.loads((DATA_DIR / "recent_claims.json").read_text(encoding="utf-8"))
 
 
+def _load_v2_overlap() -> dict:
+    return json.loads((DATA_DIR / "members_v2_overlap.json").read_text(encoding="utf-8"))
+
+
 def test_full_dataset_dedupe_suppression_and_idempotent_replay(client, db_session):
     r1 = client.post("/v1/ingest/members", json=_load_page(1), headers=BRIGHTWATER_HEADERS)
     r2 = client.post("/v1/ingest/members", json=_load_page(2), headers=BRIGHTWATER_HEADERS)
@@ -301,3 +305,125 @@ def test_health_ready_metrics_and_seed(client, db_session):
     metrics_resp = client.get("/metrics")
     assert metrics_resp.status_code == 200
     assert "brightwater_golden_members_total 112" in metrics_resp.text
+
+
+def test_v2_overlap_cutover_safety_and_idempotency(client):
+    for p in (1, 2, 3):
+        client.post("/v1/ingest/members", json=_load_page(p), headers=BRIGHTWATER_HEADERS)
+
+    res = client.post("/v1/ingest/members", json=_load_v2_overlap(), headers=BRIGHTWATER_HEADERS)
+    assert res.status_code == 200
+    body = res.json()
+    assert body["schema_version"] == "2"
+    assert body["received"] == 6
+    assert body["inserted"] == 1  # SYN-M-120388
+    assert body["updated"] == 5   # 659317, 771205, 231497, 999374 x2
+    assert body["replayed"] == 0
+
+    # Replay of v2 overlap must be a strict no-op
+    replay = client.post("/v1/ingest/members", json=_load_v2_overlap(), headers=BRIGHTWATER_HEADERS)
+    assert replay.status_code == 200
+    assert replay.json()["inserted"] == 0
+    assert replay.json()["updated"] == 0
+    assert replay.json()["replayed"] == 6
+
+    # 1. SYN-M-659317: v2 consent=revoked suppresses from worklist
+    rosa = client.get("/v1/members/SYN-M-659317", headers=BRIGHTWATER_HEADERS).json()
+    assert rosa["first_name"] == "Rosa"
+    assert rosa["contact_prefs"]["do_not_contact"] is True
+    assert rosa["contactable"] is False
+    assert rosa["effective_channels"] == {"phone": False, "sms": False}
+
+    # 2. syn-m-771205: normalized uppercase, COL-E closed, -06:00 -> UTC, preserves v1 phone channel
+    darnell = client.get("/v1/members/SYN-M-771205", headers=BRIGHTWATER_HEADERS).json()
+    assert darnell["canonical_member_key"] == "SYN-M-771205"
+    assert darnell["open_gaps"] == ["CBP"]
+    assert darnell["last_contact_at"].startswith("2026-11-20T16:00:00")
+    assert darnell["contactable"] is True
+    assert darnell["effective_channels"]["phone"] is True
+
+    # 3. SYN-M-231497: stale v2 (2026-11-01) and deceased sticky guard must NOT reactivate
+    deceased = client.get("/v1/members/SYN-M-231497", headers=BRIGHTWATER_HEADERS).json()
+    assert deceased["first_name"] == "Yolanda"
+    assert deceased["enrollment_status"] == "deceased"
+    assert deceased["contactable"] is False
+
+    # 4. SYN-M-999374: newer record_updated_at (2026-12-16 11:30Z) beats 12-15 and v1 (12-10); pending -> active
+    mei = client.get("/v1/members/SYN-M-999374", headers=BRIGHTWATER_HEADERS).json()
+    assert mei["first_name"] == "Mei"
+    assert mei["care_manager"] == "Chandra P."
+    assert mei["enrollment_status"] == "active"
+    assert mei["contactable"] is True
+
+    # 5. SYN-M-120388: new v2-only member without channel flags must NOT be assumed callable
+    pruitt = client.get("/v1/members/SYN-M-120388", headers=BRIGHTWATER_HEADERS).json()
+    assert pruitt["contact_prefs"]["phone"] is False
+    assert pruitt["contact_prefs"]["sms"] is False
+    assert pruitt["contactable"] is False
+    assert "no_allowed_channel" in pruitt["suppression_reasons"]
+    assert "v2_channel_flags_missing" in pruitt["data_flags"]
+
+    # Worklist excludes revoked (659317), deceased (231497), and missing-channel v2-only (120388),
+    # while including activated 999374 -> 98 - 1 (659317) + 1 (999374) = 98 callable
+    wl = client.get("/v1/worklist?limit=200", headers=BRIGHTWATER_HEADERS).json()
+    wl_keys = {m["canonical_member_key"] for m in wl["data"]}
+    assert "SYN-M-659317" not in wl_keys
+    assert "SYN-M-231497" not in wl_keys
+    assert "SYN-M-120388" not in wl_keys
+    assert "SYN-M-771205" in wl_keys
+    assert "SYN-M-999374" in wl_keys
+
+    # Per-version metrics & status counts
+    status = client.get("/admin/status?format=json").json()
+    bw = next(t for t in status["tenants"] if t["tenant_id"] == "brightwater")
+    assert bw["v1_raw_events"] == 115
+    assert bw["v2_raw_events"] == 6
+    metrics_text = client.get("/metrics").text
+    assert "brightwater_raw_events_v1_total 115" in metrics_text
+    assert "brightwater_raw_events_v2_total 6" in metrics_text
+
+
+def test_v2_sticky_dnc_and_out_of_order_and_rollback(client):
+    # v1 DNC member SYN-M-423710 must stay DNC even if newer v2 sends consent.outreach=granted
+    for p in (1, 2, 3):
+        client.post("/v1/ingest/members", json=_load_page(p), headers=BRIGHTWATER_HEADERS)
+
+    v2_grant_over_dnc = {
+        "schema_version": "2",
+        "generated_at": "2026-12-16T14:00:00Z",
+        "records": [
+            {
+                "member_id": "SYN-M-423710",
+                "name": {"given": "Michael", "family": "Abernathy"},
+                "birth_year": 1964,
+                "contact": {"phone": "(216) 555-0160", "language": "en"},
+                "assignment": {"care_manager": "Ito M."},
+                "risk": {"score": 3.5},
+                "gaps": [{"measure": "CBP", "status": "open"}],
+                "last_contact": {"at": "2026-12-15T10:00:00Z", "outcome": "reached"},
+                "consent": {"outreach": "granted"},
+                "enrollment": {"status": "active"},
+                "record_updated_at": "2026-12-16T12:00:00Z",
+            }
+        ],
+    }
+    client.post("/v1/ingest/members", json=v2_grant_over_dnc, headers=BRIGHTWATER_HEADERS)
+    abernathy = client.get("/v1/members/SYN-M-423710", headers=BRIGHTWATER_HEADERS).json()
+    assert abernathy["contact_prefs"]["do_not_contact"] is True
+    assert abernathy["contactable"] is False
+
+    # Out-of-order v2 (reversed records) still picks newer record_updated_at
+    v2_rev = _load_v2_overlap()
+    v2_rev["records"] = list(reversed(v2_rev["records"]))
+    client.post("/v1/ingest/members", json=v2_rev, headers=BRIGHTWATER_HEADERS)
+    assert client.get("/v1/members/SYN-M-999374", headers=BRIGHTWATER_HEADERS).json()["care_manager"] == "Chandra P."
+
+    # Rollback to v1 state removes v2-only member and restores v1 golden values
+    rb = client.post("/v1/admin/rollback-v2", headers=BRIGHTWATER_HEADERS)
+    assert rb.status_code == 200
+    assert rb.json()["golden_members"] == 112
+    assert client.get("/v1/members/SYN-M-120388", headers=BRIGHTWATER_HEADERS).status_code == 404
+    restored_659317 = client.get("/v1/members/SYN-M-659317", headers=BRIGHTWATER_HEADERS).json()
+    assert restored_659317["first_name"] == "Nadine"
+    assert restored_659317["contact_prefs"]["do_not_contact"] is False
+    assert restored_659317["contactable"] is True

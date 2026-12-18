@@ -30,7 +30,7 @@ docker run -p 8000:8000 brightwater-mdm
 
 ## API Endpoints
 - `GET /healthz`, `GET /readyz`, `GET /metrics`, `GET /admin/status` (`?format=json` supported)
-- `POST /v1/ingest/members` — ingest a paginated member export (`members_page_*.json` shape)
+- `POST /v1/ingest/members` — ingest a paginated member export (supports both v1 `data[]` and v2 `records[]` payloads during overlap)
 - `POST /v1/ingest/claims` — ingest claims (`recent_claims.json` shape)
 - `POST /v1/outcomes` — persist outreach outcomes idempotently (implements the endpoint noted in `metadata.json`)
 - `GET /v1/members/{member_key}` — lookup golden record by canonical key or merged alias
@@ -38,6 +38,7 @@ docker run -p 8000:8000 brightwater-mdm
 - `GET /v1/worklist` — prioritised callable outreach list (`priority_score DESC`, excludes DNC/deceased/pending)
 - `GET /v1/admin/dead-letters` — tenant-scoped quarantine / DLQ records
 - `GET /v1/admin/audit` — tenant-scoped merge decision audit trail
+- `POST /v1/admin/rollback-v2` — rebuild tenant golden records from v1 raw events + local outcomes (pair with `ACCEPT_SCHEMA_V2=false`)
 
 ## Assumptions
 - Freshness target: 15-minute micro-batch; `<200 ms` p95 lookups for 21 care managers (~546 calls/day).

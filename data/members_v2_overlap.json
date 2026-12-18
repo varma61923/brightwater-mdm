@@ -1,0 +1,100 @@
+{
+  "schema_version": "2",
+  "generated_at": "2026-12-16T14:00:00Z",
+  "records": [
+    {
+      "member_id": "SYN-M-659317",
+      "name": { "given": "Rosa", "family": "Delacruz" },
+      "birth_year": 1961,
+      "contact": { "phone": "+1-409-555-0142", "language": "es" },
+      "assignment": { "care_manager": "Chandra P." },
+      "risk": { "score": 2.84 },
+      "gaps": [
+        { "measure": "CBP", "status": "open" },
+        { "measure": "COL-E", "status": "open" }
+      ],
+      "last_contact": { "at": "2026-10-02T15:10:00Z", "outcome": "no_answer" },
+      "consent": { "outreach": "revoked" },
+      "enrollment": { "status": "active" },
+      "record_updated_at": "2026-12-16T09:12:00Z"
+    },
+    {
+      "member_id": "syn-m-771205",
+      "name": { "given": "Darnell", "family": "Okafor" },
+      "birth_year": 1958,
+      "contact": { "phone": "+1-713-555-0187", "language": "en" },
+      "assignment": { "care_manager": "Chandra P." },
+      "risk": { "score": 3.10 },
+      "gaps": [
+        { "measure": "CBP", "status": "open" },
+        { "measure": "COL-E", "status": "closed" }
+      ],
+      "last_contact": { "at": "2026-11-20T10:00:00-06:00", "outcome": "left_voicemail" },
+      "consent": { "outreach": "granted" },
+      "enrollment": { "status": "active" },
+      "record_updated_at": "2026-12-16T08:40:00Z"
+    },
+    {
+      "member_id": "SYN-M-231497",
+      "name": { "given": "Harold", "family": "Benoit" },
+      "birth_year": 1949,
+      "contact": { "phone": "+1-409-555-0110", "language": "en" },
+      "assignment": { "care_manager": "Chandra P." },
+      "risk": { "score": 3.55 },
+      "gaps": [
+        { "measure": "CBP", "status": "open" }
+      ],
+      "last_contact": { "at": null, "outcome": null },
+      "consent": { "outreach": "granted" },
+      "enrollment": { "status": "active" },
+      "record_updated_at": "2026-11-01T00:00:00Z"
+    },
+    {
+      "member_id": "SYN-M-999374",
+      "name": { "given": "Mei", "family": "Tran" },
+      "birth_year": 1970,
+      "contact": { "phone": "+1-281-555-0163", "language": "vi" },
+      "assignment": { "care_manager": "Ito M." },
+      "risk": { "score": 2.20 },
+      "gaps": [
+        { "measure": "CBP", "status": "open" },
+        { "measure": "COL-E", "status": "open" }
+      ],
+      "last_contact": { "at": "2026-09-14T13:30:00Z", "outcome": "reached" },
+      "consent": { "outreach": "granted" },
+      "enrollment": { "status": "active" },
+      "record_updated_at": "2026-12-15T22:05:00Z"
+    },
+    {
+      "member_id": "SYN-M-999374",
+      "name": { "given": "Mei", "family": "Tran" },
+      "birth_year": 1970,
+      "contact": { "phone": "+1-281-555-0163", "language": "vi" },
+      "assignment": { "care_manager": "Chandra P." },
+      "risk": { "score": 2.20 },
+      "gaps": [
+        { "measure": "CBP", "status": "open" },
+        { "measure": "COL-E", "status": "open" }
+      ],
+      "last_contact": { "at": "2026-09-14T13:30:00Z", "outcome": "reached" },
+      "consent": { "outreach": "granted" },
+      "enrollment": { "status": "active" },
+      "record_updated_at": "2026-12-16T11:30:00Z"
+    },
+    {
+      "member_id": "SYN-M-120388",
+      "name": { "given": "Yolanda", "family": "Pruitt" },
+      "birth_year": 1966,
+      "contact": { "phone": "+1-409-555-0199", "language": "en" },
+      "assignment": { "care_manager": "Brooks T." },
+      "risk": { "score": 1.75 },
+      "gaps": [
+        { "measure": "COL-E", "status": "open" }
+      ],
+      "last_contact": { "at": null, "outcome": null },
+      "consent": { "outreach": "granted" },
+      "enrollment": { "status": "active" },
+      "record_updated_at": "2026-12-16T07:00:00Z"
+    }
+  ]
+}
