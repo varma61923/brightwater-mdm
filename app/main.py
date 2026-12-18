@@ -21,6 +21,7 @@ from app.merge import (
     ingest_claims_payload,
     ingest_members_payload,
     record_outcome,
+    rollback_v2_for_tenant,
     seed_default_data,
     serialize_golden,
 )
@@ -132,6 +133,14 @@ def get_metrics(db: Session = Depends(get_db)) -> str:
         "brightwater_golden_members_total": db.scalar(select(func.count(GoldenMember.golden_id)))
         or 0,
         "brightwater_raw_events_total": db.scalar(select(func.count(RawEvent.id))) or 0,
+        "brightwater_raw_events_v1_total": db.scalar(
+            select(func.count(RawEvent.id)).where(RawEvent.schema_version == "1")
+        )
+        or 0,
+        "brightwater_raw_events_v2_total": db.scalar(
+            select(func.count(RawEvent.id)).where(RawEvent.schema_version == "2")
+        )
+        or 0,
         "brightwater_dlq_total": db.scalar(select(func.count(DeadLetterRecord.id))) or 0,
         "brightwater_audit_total": db.scalar(select(func.count(MergeAudit.id))) or 0,
     }
@@ -157,7 +166,7 @@ def admin_status(
         rows.append(
             "<tr>"
             f"<td><strong>{html.escape(t['tenant_id'])}</strong><br><small>{html.escape(t['name'])}</small></td>"
-            f"<td>{t['raw_events']}</td>"
+            f"<td>{t['raw_events']} (v1:{t['v1_raw_events']} / v2:{t['v2_raw_events']})</td>"
             f"<td>{t['golden_members']}</td>"
             f"<td>{t['callable_members']}</td>"
             f"<td>{t['dnc_suppressed']}</td>"
@@ -175,7 +184,7 @@ def admin_status(
             "<tr>"
             f"<td>{html.escape(r['run_id'])}</td>"
             f"<td>{html.escape(r['tenant_id'])}</td>"
-            f"<td>{html.escape(r['kind'])}</td>"
+            f"<td>{html.escape(r['kind'])} (v{html.escape(r.get('schema_version', '1'))})</td>"
             f"<td>{r['received']}</td>"
             f"<td>{r['inserted']}</td>"
             f"<td>{r['updated']}</td>"
@@ -243,12 +252,15 @@ def ingest_members(
 ) -> IngestSummaryOut:
     try:
         run = ingest_members_payload(db, tenant_id=tenant_id, payload=payload, source_name=source_name)
+    except PermissionError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return IngestSummaryOut(
         run_id=run.run_id,
         tenant_id=run.tenant_id,
         source_name=run.source_name,
+        schema_version=run.schema_version,
         received=run.received_count,
         inserted=run.inserted_count,
         updated=run.updated_count,
@@ -452,3 +464,12 @@ def list_audit(
             for r in rows
         ],
     }
+
+
+@app.post("/v1/admin/rollback-v2")
+def admin_rollback_v2(
+    tenant_id: str = Depends(resolve_tenant),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Rebuild golden records for this tenant from schema v1 raw events and local outcomes."""
+    return rollback_v2_for_tenant(db, tenant_id=tenant_id)
