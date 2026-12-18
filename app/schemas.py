@@ -13,10 +13,12 @@ class ContactPrefsIn(BaseModel):
 
 
 class MemberRecordIn(BaseModel):
+    """Orchard Member API v1 record shape."""
+
     member_key: str = Field(..., min_length=3, max_length=64)
     first_name: str = Field(..., min_length=1, max_length=128)
     last_name: str = Field(..., min_length=1, max_length=128)
-    sex: str = Field(..., min_length=1, max_length=16)
+    sex: str = Field(default="U", min_length=1, max_length=16)
     birth_year: int = Field(..., ge=1900, le=2026)
     preferred_language: str = Field(default="en", min_length=2, max_length=16)
     phone: str = Field(default="", max_length=32)
@@ -29,54 +31,58 @@ class MemberRecordIn(BaseModel):
     enrollment_status: Literal["active", "pending", "deceased"]
 
 
-class NameV2In(BaseModel):
+class V2NameIn(BaseModel):
     given: str = Field(..., min_length=1, max_length=128)
     family: str = Field(..., min_length=1, max_length=128)
 
 
-class ContactV2In(BaseModel):
+class V2ContactIn(BaseModel):
     phone: str = Field(default="", max_length=32)
     language: str = Field(default="en", min_length=2, max_length=16)
 
 
-class AssignmentV2In(BaseModel):
+class V2AssignmentIn(BaseModel):
     care_manager: str = Field(..., min_length=1, max_length=128)
 
 
-class RiskV2In(BaseModel):
+class V2RiskIn(BaseModel):
     score: float = Field(..., ge=0.0, le=50.0)
 
 
-class GapV2In(BaseModel):
-    measure: str = Field(..., min_length=1, max_length=64)
+class V2GapIn(BaseModel):
+    measure: str = Field(..., min_length=1, max_length=32)
     status: Literal["open", "closed"]
 
 
-class LastContactV2In(BaseModel):
+class V2LastContactIn(BaseModel):
     at: str | None = None
     outcome: str | None = None
 
 
-class ConsentV2In(BaseModel):
+class V2ConsentIn(BaseModel):
     outreach: Literal["granted", "revoked"]
 
 
-class EnrollmentV2In(BaseModel):
+class V2EnrollmentIn(BaseModel):
     status: Literal["active", "pending", "deceased"]
 
 
 class MemberRecordV2In(BaseModel):
+    """Orchard Member API v2 record shape."""
+
     member_id: str = Field(..., min_length=3, max_length=64)
-    name: NameV2In
+    name: V2NameIn
     birth_year: int = Field(..., ge=1900, le=2026)
-    contact: ContactV2In
-    assignment: AssignmentV2In
-    risk: RiskV2In
-    gaps: list[GapV2In] = Field(default_factory=list)
-    last_contact: LastContactV2In = Field(default_factory=LastContactV2In)
-    consent: ConsentV2In
-    enrollment: EnrollmentV2In
-    record_updated_at: str = Field(..., min_length=10, max_length=64)
+    sex: str | None = Field(default=None, min_length=1, max_length=16)
+    contact: V2ContactIn
+    assignment: V2AssignmentIn
+    risk: V2RiskIn
+    gaps: list[V2GapIn] = Field(default_factory=list)
+    last_contact: V2LastContactIn = Field(default_factory=V2LastContactIn)
+    consent: V2ConsentIn
+    enrollment: V2EnrollmentIn
+    record_updated_at: str
+    schema_version: str | None = "2"
 
 
 class ClaimRecordIn(BaseModel):

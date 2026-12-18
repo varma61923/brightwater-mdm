@@ -31,6 +31,8 @@ _ALLOWED_LOG_FIELDS = frozenset(
         "golden_count",
         "claims_inserted",
         "claims_replayed",
+        "rebuilt_golden_count",
+        "v1_events_replayed",
     }
 )
 

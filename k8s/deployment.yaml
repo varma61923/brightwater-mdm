@@ -37,6 +37,8 @@ spec:
               value: "false"
             - name: AUTO_SEED_ON_STARTUP
               value: "false"
+            - name: ENABLE_V2_INGEST
+              value: "true"
           readinessProbe:
             httpGet:
               path: /readyz

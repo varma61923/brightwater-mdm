@@ -24,37 +24,85 @@ engine = _build_engine()
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
 
 
+def _apply_additive_migrations() -> None:
+    """Idempotent additive schema upgrades for live Postgres/SQLite databases."""
+    inspector = inspect(engine)
+    dialect = engine.dialect.name
+    ts_type = "TIMESTAMP WITH TIME ZONE" if dialect == "postgresql" else "DATETIME"
+    additions: dict[str, list[tuple[str, str]]] = {
+        "ingest_runs": [("schema_version", "VARCHAR(16) NOT NULL DEFAULT '1'")],
+        "raw_events": [("schema_version", "VARCHAR(16) NOT NULL DEFAULT '1'")],
+        "golden_members": [
+            ("record_updated_at", f"{ts_type} NULL"),
+            ("last_schema_version", "VARCHAR(16) NOT NULL DEFAULT '1'"),
+        ],
+    }
+    with engine.begin() as conn:
+        for table, cols in additions.items():
+            if not inspector.has_table(table):
+                continue
+            existing = {c["name"] for c in inspector.get_columns(table)}
+            for col_name, col_def in cols:
+                if col_name not in existing:
+                    if dialect == "postgresql":
+                        conn.execute(
+                            text(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col_name} {col_def}")
+                        )
+                    else:
+                        conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}"))
+
+        if inspector.has_table("golden_members"):
+            gm_cols = {c["name"] for c in inspector.get_columns("golden_members")}
+            if "record_updated_at_utc" in gm_cols and "record_updated_at" in gm_cols:
+                conn.execute(
+                    text(
+                        "UPDATE golden_members SET record_updated_at = record_updated_at_utc "
+                        "WHERE record_updated_at IS NULL AND record_updated_at_utc IS NOT NULL"
+                    )
+                )
+            conn.execute(
+                text(
+                    "UPDATE golden_members SET record_updated_at = '2026-12-10T00:00:00+00:00' "
+                    "WHERE record_updated_at IS NULL"
+                )
+            )
+            conn.execute(
+                text(
+                    "UPDATE golden_members SET last_contact_outcome = 'voicemail' "
+                    "WHERE last_contact_outcome = 'left_voicemail'"
+                )
+            )
+
+        if inspector.has_table("raw_events") and inspector.has_table("ingest_runs"):
+            # Upgrade any prior v2 seed rows logged under the old v1 source_name so
+            # seed_default_data re-ingests v2 cleanly under orchard_members_v2_api once.
+            legacy_v2 = conn.execute(
+                text(
+                    "SELECT COUNT(*) FROM raw_events "
+                    "WHERE schema_version = '2' AND source_name = 'orchard_members_api'"
+                )
+            ).scalar()
+            if legacy_v2 and legacy_v2 > 0:
+                conn.execute(
+                    text(
+                        "DELETE FROM ingest_runs WHERE run_id IN ("
+                        "SELECT DISTINCT run_id FROM raw_events "
+                        "WHERE schema_version = '2' AND source_name = 'orchard_members_api')"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "DELETE FROM raw_events "
+                        "WHERE schema_version = '2' AND source_name = 'orchard_members_api'"
+                    )
+                )
+
+
 def init_db() -> None:
     from app import models  # noqa: F401
 
     Base.metadata.create_all(bind=engine)
-    _ensure_v2_columns()
-
-
-def _ensure_v2_columns() -> None:
-    """Idempotently add v2 schema columns if upgrading an existing Stage 2 database."""
-    inspector = inspect(engine)
-    ts_type = "TIMESTAMPTZ" if engine.dialect.name == "postgresql" else "DATETIME"
-    migrations = [
-        ("ingest_runs", "schema_version", "VARCHAR(16) DEFAULT '1'"),
-        ("raw_events", "schema_version", "VARCHAR(16) DEFAULT '1'"),
-        ("golden_members", "record_updated_at_utc", f"{ts_type}"),
-        ("golden_members", "last_schema_version", "VARCHAR(16) DEFAULT '1'"),
-    ]
-    with engine.begin() as conn:
-        for table, column, col_def in migrations:
-            if not inspector.has_table(table):
-                continue
-            existing = {col["name"] for col in inspector.get_columns(table)}
-            if column not in existing:
-                conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}"))
-        if inspector.has_table("golden_members"):
-            conn.execute(
-                text(
-                    "UPDATE golden_members SET record_updated_at_utc = '2026-12-10T00:00:00+00:00' "
-                    "WHERE record_updated_at_utc IS NULL"
-                )
-            )
+    _apply_additive_migrations()
 
 
 def get_db() -> Generator[Session, None, None]:

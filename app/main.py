@@ -21,9 +21,10 @@ from app.merge import (
     ingest_claims_payload,
     ingest_members_payload,
     record_outcome,
-    rollback_v2_for_tenant,
+    rollback_v2_to_v1,
     seed_default_data,
     serialize_golden,
+    set_v2_enabled,
 )
 from app.metrics import metrics
 from app.models import DeadLetterRecord, GoldenMember, MergeAudit, RawEvent
@@ -35,10 +36,9 @@ logger = get_logger("brightwater.api")
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
-    settings = get_settings()
-    if settings.auto_seed_on_startup:
+    if get_settings().auto_seed_on_startup:
         with SessionLocal() as db:
-            seed_default_data(db, include_v2=settings.auto_seed_v2_on_startup)
+            seed_default_data(db)
     yield
 
 
@@ -46,8 +46,8 @@ app = FastAPI(
     title="Brightwater Member Ingest & Merge Service",
     version=get_settings().service_version,
     description=(
-        "Tenant-isolated, idempotent golden-record service with event-time merging, "
-        "strict opt-out suppression, DLQ handling, and merge audit trail."
+        "Tenant-isolated, idempotent golden-record service supporting Orchard v1 & v2 overlap "
+        "ingestion, event-time merging, strict opt-out/deceased suppression, rollback, DLQ, and audit."
     ),
     lifespan=lifespan,
 )
@@ -66,7 +66,6 @@ async def structured_logging_middleware(request: Request, call_next):
     finally:
         duration_ms = round((time.perf_counter() - start) * 1000, 2)
         route = request.scope.get("route")
-        # Log route template only — never raw paths or query strings containing PHI.
         route_template = getattr(route, "path", "unmatched")
         metrics.inc(
             "brightwater_http_requests_total",
@@ -130,18 +129,14 @@ def readyz(response: Response, db: Session = Depends(get_db)) -> dict[str, str]:
 
 @app.get("/metrics", response_class=PlainTextResponse)
 def get_metrics(db: Session = Depends(get_db)) -> str:
+    v1_count = db.scalar(select(func.count(RawEvent.id)).where(RawEvent.schema_version == "1")) or 0
+    v2_count = db.scalar(select(func.count(RawEvent.id)).where(RawEvent.schema_version == "2")) or 0
     gauges = {
         "brightwater_golden_members_total": db.scalar(select(func.count(GoldenMember.golden_id)))
         or 0,
         "brightwater_raw_events_total": db.scalar(select(func.count(RawEvent.id))) or 0,
-        "brightwater_raw_events_v1_total": db.scalar(
-            select(func.count(RawEvent.id)).where(RawEvent.schema_version == "1")
-        )
-        or 0,
-        "brightwater_raw_events_v2_total": db.scalar(
-            select(func.count(RawEvent.id)).where(RawEvent.schema_version == "2")
-        )
-        or 0,
+        'brightwater_raw_events_by_version_total{schema_version="1"}': v1_count,
+        'brightwater_raw_events_by_version_total{schema_version="2"}': v2_count,
         "brightwater_dlq_total": db.scalar(select(func.count(DeadLetterRecord.id))) or 0,
         "brightwater_audit_total": db.scalar(select(func.count(MergeAudit.id))) or 0,
     }
@@ -164,10 +159,11 @@ def admin_status(
 
     rows = []
     for t in summary["tenants"]:
+        v2_badge = "on" if t["v2_ingest_enabled"] else "halted"
         rows.append(
             "<tr>"
             f"<td><strong>{html.escape(t['tenant_id'])}</strong><br><small>{html.escape(t['name'])}</small></td>"
-            f"<td>{t['raw_events']} (v1:{t['v1_raw_events']} / v2:{t['v2_raw_events']})</td>"
+            f"<td>{t['v1_events']} / {t['v2_events']} ({v2_badge})</td>"
             f"<td>{t['golden_members']}</td>"
             f"<td>{t['callable_members']}</td>"
             f"<td>{t['dnc_suppressed']}</td>"
@@ -185,7 +181,7 @@ def admin_status(
             "<tr>"
             f"<td>{html.escape(r['run_id'])}</td>"
             f"<td>{html.escape(r['tenant_id'])}</td>"
-            f"<td>{html.escape(r['kind'])} (v{html.escape(r.get('schema_version', '1'))})</td>"
+            f"<td>{html.escape(r['kind'])} (v{html.escape(r['schema_version'])})</td>"
             f"<td>{r['received']}</td>"
             f"<td>{r['inserted']}</td>"
             f"<td>{r['updated']}</td>"
@@ -212,7 +208,7 @@ def admin_status(
   </style>
 </head>
 <body>
-  <h1>Brightwater Member Ingest &amp; Merge <span class="badge">ready</span></h1>
+  <h1>Brightwater Member Ingest &amp; Merge <span class="badge">v1 + v2 ready</span></h1>
   <p class="sub">Aggregate non-PHI operational status · v{html.escape(summary['version'])} ·
     <a href="/docs">OpenAPI Docs</a>
     <a href="/admin/status?format=json">JSON Status</a>
@@ -223,7 +219,7 @@ def admin_status(
   <table>
     <thead>
       <tr>
-        <th>Tenant</th><th>Raw Events</th><th>Golden</th><th>Callable</th>
+        <th>Tenant</th><th>Raw Events (v1 / v2)</th><th>Golden</th><th>Callable</th>
         <th>DNC</th><th>Deceased</th><th>Pending</th><th>Claims</th><th>DLQ</th><th>Audit</th>
       </tr>
     </thead>
@@ -233,7 +229,7 @@ def admin_status(
   <table>
     <thead>
       <tr>
-        <th>Run ID</th><th>Tenant</th><th>Kind</th><th>Received</th>
+        <th>Run ID</th><th>Tenant</th><th>Kind / Schema</th><th>Received</th>
         <th>Inserted</th><th>Updated</th><th>Merged</th><th>Replayed</th><th>DLQ</th>
       </tr>
     </thead>
@@ -244,12 +240,11 @@ def admin_status(
     return HTMLResponse(content=page)
 
 
-@app.post("/v1/ingest/members", response_model=IngestSummaryOut)
-def ingest_members(
+def _handle_member_ingest(
     payload: dict[str, Any],
-    source_name: str = Query(default="orchard_members_api", max_length=128),
-    tenant_id: str = Depends(resolve_tenant),
-    db: Session = Depends(get_db),
+    source_name: str | None,
+    tenant_id: str,
+    db: Session,
 ) -> IngestSummaryOut:
     try:
         run = ingest_members_payload(db, tenant_id=tenant_id, payload=payload, source_name=source_name)
@@ -271,6 +266,44 @@ def ingest_members(
     )
 
 
+@app.post("/v1/ingest/members", response_model=IngestSummaryOut)
+def ingest_members_v1_or_v2(
+    payload: dict[str, Any],
+    source_name: str | None = Query(default=None, max_length=128),
+    tenant_id: str = Depends(resolve_tenant),
+    db: Session = Depends(get_db),
+) -> IngestSummaryOut:
+    return _handle_member_ingest(payload, source_name, tenant_id, db)
+
+
+@app.post("/v2/ingest/members", response_model=IngestSummaryOut)
+def ingest_members_v2(
+    payload: dict[str, Any],
+    source_name: str | None = Query(default=None, max_length=128),
+    tenant_id: str = Depends(resolve_tenant),
+    db: Session = Depends(get_db),
+) -> IngestSummaryOut:
+    return _handle_member_ingest(payload, source_name, tenant_id, db)
+
+
+@app.post("/v1/admin/rollback/v2")
+def admin_rollback_v2(
+    disable_v2: bool = Query(default=True),
+    tenant_id: str = Depends(resolve_tenant),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return rollback_v2_to_v1(db, tenant_id=tenant_id, disable_v2=disable_v2)
+
+
+@app.post("/v1/admin/v2/enable")
+def admin_enable_v2(
+    enabled: bool = Query(default=True),
+    tenant_id: str = Depends(resolve_tenant),
+) -> dict[str, Any]:
+    set_v2_enabled(tenant_id, enabled)
+    return {"tenant_id": tenant_id, "v2_ingest_enabled": enabled}
+
+
 @app.post("/v1/ingest/claims", response_model=IngestSummaryOut)
 def ingest_claims(
     payload: dict[str, Any],
@@ -286,6 +319,7 @@ def ingest_claims(
         run_id=run.run_id,
         tenant_id=run.tenant_id,
         source_name=run.source_name,
+        schema_version=run.schema_version,
         received=run.received_count,
         inserted=run.inserted_count,
         updated=run.updated_count,
@@ -465,12 +499,3 @@ def list_audit(
             for r in rows
         ],
     }
-
-
-@app.post("/v1/admin/rollback-v2")
-def admin_rollback_v2(
-    tenant_id: str = Depends(resolve_tenant),
-    db: Session = Depends(get_db),
-) -> dict[str, Any]:
-    """Rebuild golden records for this tenant from schema v1 raw events and local outcomes."""
-    return rollback_v2_for_tenant(db, tenant_id=tenant_id)

@@ -27,19 +27,25 @@ from app.models import (
     utcnow,
 )
 from app.normalize import (
+    adapt_v2_to_canonical_input,
     are_first_names_equivalent,
     compute_content_hash,
-    detect_member_payload_version,
+    detect_payload_version,
     ensure_utc,
     is_canonical_first_name,
     normalize_claim_record,
     normalize_member_record,
-    normalize_member_v2_record,
     parse_iso_utc,
     pick_canonical_first_name,
     snapshot_end_utc,
 )
-from app.schemas import ClaimRecordIn, GoldenMemberOut, MemberRecordIn, MemberRecordV2In, OutcomeIn
+from app.schemas import (
+    ClaimRecordIn,
+    GoldenMemberOut,
+    MemberRecordIn,
+    MemberRecordV2In,
+    OutcomeIn,
+)
 
 logger = get_logger("brightwater.merge")
 
@@ -48,6 +54,22 @@ STATUS_RANK: dict[str, int] = {
     "active": 2,
     "deceased": 3,
 }
+
+# Runtime kill-switch set by rollback endpoint (overrides env until re-enabled).
+_V2_DISABLED_TENANTS: set[str] = set()
+
+
+def is_v2_enabled(tenant_id: str) -> bool:
+    if not get_settings().enable_v2_ingest:
+        return False
+    return tenant_id not in _V2_DISABLED_TENANTS
+
+
+def set_v2_enabled(tenant_id: str, enabled: bool) -> None:
+    if enabled:
+        _V2_DISABLED_TENANTS.discard(tenant_id)
+    else:
+        _V2_DISABLED_TENANTS.add(tenant_id)
 
 
 def ensure_tenant(db: Session, tenant_id: str, name: str | None = None) -> None:
@@ -168,7 +190,7 @@ def compute_priority(golden: GoldenMember) -> tuple[bool, list[str], float, list
         else:
             channel_adj = -15.0
             reasons.append("wrong_number_verify_phone(-15)")
-    elif outcome in ("voicemail", "left_voicemail", "no_answer") and days_since is not None and days_since >= 14:
+    elif outcome in ("voicemail", "no_answer") and days_since is not None and days_since >= 14:
         channel_adj = 5.0
         reasons.append("follow_up_due(+5)")
 
@@ -197,7 +219,7 @@ def _create_golden(
         flags.append("future_last_contact_at_quarantined")
     if rec["timestamp_parse_error"]:
         flags.append("invalid_last_contact_at_quarantined")
-    if rec.get("channel_flags_missing"):
+    if not rec["has_channel_prefs"]:
         flags.append("v2_channel_flags_missing")
 
     golden = GoldenMember(
@@ -218,14 +240,14 @@ def _create_golden(
         open_gaps_json=rec["open_gaps"],
         last_contact_at=rec["event_time_utc"],
         last_contact_outcome=rec["last_contact_outcome"],
-        contact_phone=bool(rec["contact_phone"]) if rec["contact_phone"] is not None else False,
-        contact_sms=bool(rec["contact_sms"]) if rec["contact_sms"] is not None else False,
+        contact_phone=rec["contact_phone"],
+        contact_sms=rec["contact_sms"],
         do_not_contact=rec["do_not_contact"],
         enrollment_status=rec["enrollment_status"],
         snapshot_date=rec["snapshot_date"],
-        data_flags_json=sorted(set(flags)),
+        data_flags_json=flags,
         event_time_utc=rec["event_time_utc"],
-        record_updated_at_utc=rec["record_updated_at_utc"],
+        record_updated_at=rec["record_updated_at"],
         last_schema_version=rec["schema_version"],
         version=1,
     )
@@ -236,7 +258,7 @@ def _create_golden(
             tenant_id=tenant_id,
             source_member_key=rec["member_key"],
             golden_id=golden_id,
-            match_reason="canonical_create",
+            match_reason=f"canonical_create_v{rec['schema_version']}",
         )
     )
     _audit(
@@ -245,10 +267,40 @@ def _create_golden(
         run_id,
         golden_id,
         decision="inserted",
-        reason="new_golden_record",
-        new_ts=rec["event_time_utc"],
+        reason=f"new_golden_record_v{rec['schema_version']}",
+        new_ts=rec["record_updated_at"] or rec["event_time_utc"],
     )
     return golden
+
+
+def _compare_record_freshness(
+    old_rec_ts: datetime | None,
+    new_rec_ts: datetime | None,
+    old_contact_ts: datetime | None,
+    new_contact_ts: datetime | None,
+) -> int:
+    """Return >0 if incoming record is newer, <0 if existing is newer, 0 if tied."""
+    if old_rec_ts is not None and new_rec_ts is not None:
+        if new_rec_ts > old_rec_ts:
+            return 1
+        if new_rec_ts < old_rec_ts:
+            return -1
+    elif new_rec_ts is not None and old_rec_ts is None:
+        return 1
+    elif old_rec_ts is not None and new_rec_ts is None:
+        return -1
+
+    # Tie on record_updated_at (e.g., same v1 snapshot_date): fall back to last_contact_at.
+    if old_contact_ts is not None and new_contact_ts is not None:
+        if new_contact_ts > old_contact_ts:
+            return 1
+        if new_contact_ts < old_contact_ts:
+            return -1
+    elif new_contact_ts is not None and old_contact_ts is None:
+        return 1
+    elif old_contact_ts is not None and new_contact_ts is None:
+        return -1
+    return 0
 
 
 def _apply_merge(
@@ -260,10 +312,10 @@ def _apply_merge(
     is_cross_key: bool,
     match_reason: str,
 ) -> None:
-    old_ts = ensure_utc(golden.event_time_utc)
-    new_ts = ensure_utc(rec["event_time_utc"])
-    old_rec_ts = ensure_utc(golden.record_updated_at_utc)
-    new_rec_ts = ensure_utc(rec["record_updated_at_utc"])
+    old_contact_ts = ensure_utc(golden.event_time_utc)
+    new_contact_ts = ensure_utc(rec["event_time_utc"])
+    old_rec_ts = ensure_utc(golden.record_updated_at) or old_contact_ts
+    new_rec_ts = ensure_utc(rec["record_updated_at"]) or new_contact_ts
     flags = set(golden.data_flags_json or [])
 
     if is_cross_key:
@@ -284,12 +336,12 @@ def _apply_merge(
             golden.golden_id,
             decision="identity_merged",
             field_name="member_key",
-            old_ts=old_ts,
-            new_ts=new_ts,
+            old_ts=old_rec_ts,
+            new_ts=new_rec_ts,
             reason=f"{match_reason}:linked_alias_into_{golden.canonical_member_key}_from_{old_canonical}",
         )
 
-    # 1. Hard safety overrides (fail safe against improper outreach regardless of version/time).
+    # 1. Hard safety overrides (fail safe against improper outreach across v1 & v2).
     if rec["do_not_contact"] and not golden.do_not_contact:
         golden.do_not_contact = True
         _audit(
@@ -299,27 +351,38 @@ def _apply_merge(
             golden.golden_id,
             decision="safety_override_dnc",
             field_name="do_not_contact",
-            old_ts=old_rec_ts or old_ts,
-            new_ts=new_rec_ts or new_ts,
-            reason="sticky_do_not_contact_enforced",
+            old_ts=old_rec_ts,
+            new_ts=new_rec_ts,
+            reason=f"sticky_do_not_contact_enforced_v{rec['schema_version']}",
         )
 
-    if rec["enrollment_status"] == "deceased" and golden.enrollment_status != "deceased":
+    old_rank = STATUS_RANK.get(golden.enrollment_status, 0)
+    new_rank = STATUS_RANK.get(rec["enrollment_status"], 0)
+    if new_rank > old_rank:
         old_status = golden.enrollment_status
-        golden.enrollment_status = "deceased"
+        golden.enrollment_status = rec["enrollment_status"]
+        decision = (
+            "safety_override_deceased"
+            if rec["enrollment_status"] == "deceased"
+            else "status_upgraded"
+        )
         _audit(
             db,
             tenant_id,
             run_id,
             golden.golden_id,
-            decision="safety_override_deceased",
+            decision=decision,
             field_name="enrollment_status",
-            old_ts=old_rec_ts or old_ts,
-            new_ts=new_rec_ts or new_ts,
-            reason=f"{old_status}->deceased",
+            old_ts=old_rec_ts,
+            new_ts=new_rec_ts,
+            reason=f"{old_status}->{rec['enrollment_status']}_v{rec['schema_version']}",
         )
 
-    # Record future/corrupt contact timestamps without letting them corrupt state.
+    # Enrich unknown sex ("U" from v2) if incoming has known sex.
+    if golden.sex == "U" and rec["sex"] != "U":
+        golden.sex = rec["sex"]
+
+    # 2. Record future/corrupt contact timestamps without letting them win ordering.
     if rec["future_timestamp_detected"]:
         flags.add("had_future_timestamp_ignored")
         _audit(
@@ -329,106 +392,47 @@ def _apply_merge(
             golden.golden_id,
             decision="future_timestamp_ignored",
             field_name="last_contact_at",
-            old_ts=old_ts,
+            old_ts=old_contact_ts,
             new_ts=None,
             reason="event_time_after_snapshot_date",
         )
     if rec["timestamp_parse_error"]:
         flags.add("had_invalid_timestamp_ignored")
 
-    # 2. Record-level timestamp comparison (v2 record_updated_at vs v1 snapshot export time).
-    if new_rec_ts is not None and (old_rec_ts is None or new_rec_ts > old_rec_ts):
-        if is_cross_key:
-            best_first = pick_canonical_first_name(golden.first_name, rec["first_name"])
-            if best_first != golden.first_name:
-                golden.first_name = best_first
-                golden.norm_first_name = (
-                    rec["norm_first_name"] if best_first == rec["first_name"] else golden.norm_first_name
-                )
-            golden.open_gaps_json = sorted(set(golden.open_gaps_json or []) | set(rec["open_gaps"]))
-            golden.risk_score = max(float(golden.risk_score), float(rec["risk_score"]))
-        else:
-            golden.first_name = rec["first_name"]
-            golden.last_name = rec["last_name"]
-            golden.norm_first_name = rec["norm_first_name"]
-            golden.norm_last_name = rec["norm_last_name"]
-            golden.birth_year = rec["birth_year"]
-            golden.open_gaps_json = rec["open_gaps"]
-            golden.risk_score = rec["risk_score"]
-
-        if rec["sex"] != "U":
-            golden.sex = rec["sex"]
-        if golden.enrollment_status != "deceased":
-            golden.enrollment_status = rec["enrollment_status"]
-
-        golden.care_manager = rec["care_manager"]
-        golden.preferred_language = rec["preferred_language"]
-        golden.phone = rec["phone"] or golden.phone
-        golden.display_phone = rec["display_phone"] or golden.display_phone
-
-        if not rec["future_timestamp_detected"] and not rec["timestamp_parse_error"]:
-            golden.last_contact_at = new_ts
-            golden.event_time_utc = new_ts
-            golden.last_contact_outcome = rec["last_contact_outcome"]
-            flags.discard("future_last_contact_at_quarantined")
-            flags.discard("invalid_last_contact_at_quarantined")
-
-        if rec["contact_phone"] is not None:
-            golden.contact_phone = bool(rec["contact_phone"])
-            golden.contact_sms = bool(rec["contact_sms"])
-            flags.discard("v2_channel_flags_missing")
-
-        golden.record_updated_at_utc = new_rec_ts
-        golden.last_schema_version = rec["schema_version"]
+    # 3. Contact-level survivorship (newest valid UTC last_contact_at wins outreach fields).
+    if new_contact_ts is not None and (old_contact_ts is None or new_contact_ts > old_contact_ts):
+        golden.last_contact_at = new_contact_ts
+        golden.event_time_utc = new_contact_ts
+        golden.last_contact_outcome = rec["last_contact_outcome"]
+        flags.discard("future_last_contact_at_quarantined")
+        flags.discard("invalid_last_contact_at_quarantined")
         _audit(
             db,
             tenant_id,
             run_id,
             golden.golden_id,
-            decision="updated_newer_record_time",
-            field_name="record",
-            old_ts=old_rec_ts,
-            new_ts=new_rec_ts,
-            reason=f"schema_v{rec['schema_version']}_newer_record_updated_at",
+            decision="updated_newer_contact_time",
+            field_name="last_contact",
+            old_ts=old_contact_ts,
+            new_ts=new_contact_ts,
+            reason=f"incoming_v{rec['schema_version']}_contact_time_is_newer",
         )
-    elif old_rec_ts is not None and (new_rec_ts is None or new_rec_ts < old_rec_ts):
-        # Backfill missing v2 metadata (sex / explicit channel flags) without overwriting newer fields.
-        if golden.sex == "U" and rec["sex"] != "U":
-            golden.sex = rec["sex"]
-        if "v2_channel_flags_missing" in flags and rec["contact_phone"] is not None:
-            golden.contact_phone = bool(rec["contact_phone"])
-            golden.contact_sms = bool(rec["contact_sms"])
-            flags.discard("v2_channel_flags_missing")
+    elif old_contact_ts is not None and new_contact_ts is not None and new_contact_ts < old_contact_ts:
         _audit(
             db,
             tenant_id,
             run_id,
             golden.golden_id,
-            decision="kept_newer_record_time",
-            field_name="record",
-            old_ts=old_rec_ts,
-            new_ts=new_rec_ts,
-            reason=f"existing_record_updated_at_is_newer_than_schema_v{rec['schema_version']}",
+            decision="kept_newer_contact_time",
+            field_name="last_contact",
+            old_ts=old_contact_ts,
+            new_ts=new_contact_ts,
+            reason="existing_contact_time_is_newer",
         )
-    else:
-        # Equal record_updated_at (e.g. same-snapshot v1 batch): Stage 2 event-time & tie-break logic.
-        old_rank = STATUS_RANK.get(golden.enrollment_status, 0)
-        new_rank = STATUS_RANK.get(rec["enrollment_status"], 0)
-        if new_rank > old_rank and golden.enrollment_status != "deceased":
-            old_status = golden.enrollment_status
-            golden.enrollment_status = rec["enrollment_status"]
-            _audit(
-                db,
-                tenant_id,
-                run_id,
-                golden.golden_id,
-                decision="status_upgraded",
-                field_name="enrollment_status",
-                old_ts=old_ts,
-                new_ts=new_ts,
-                reason=f"{old_status}->{rec['enrollment_status']}",
-            )
 
+    # 4. Record-level survivorship (record_updated_at, falling back to last_contact_at).
+    cmp = _compare_record_freshness(old_rec_ts, new_rec_ts, old_contact_ts, new_contact_ts)
+    if is_cross_key:
         best_first = pick_canonical_first_name(golden.first_name, rec["first_name"])
         if best_first != golden.first_name:
             old_canon = is_canonical_first_name(golden.first_name)
@@ -446,93 +450,103 @@ def _apply_merge(
                 reason=f"preferred_full_name_over_nickname(was_canon={old_canon})",
             )
 
-        if new_ts is not None and (old_ts is None or new_ts > old_ts):
-            golden.last_contact_at = new_ts
-            golden.event_time_utc = new_ts
-            golden.last_contact_outcome = rec["last_contact_outcome"]
-            golden.care_manager = rec["care_manager"]
-            if rec["contact_phone"] is not None:
-                golden.contact_phone = bool(rec["contact_phone"])
-                golden.contact_sms = bool(rec["contact_sms"])
-                flags.discard("v2_channel_flags_missing")
-            golden.preferred_language = rec["preferred_language"]
-            golden.phone = rec["phone"] or golden.phone
-            golden.display_phone = rec["display_phone"] or golden.display_phone
-            flags.discard("future_last_contact_at_quarantined")
-            flags.discard("invalid_last_contact_at_quarantined")
-            _audit(
-                db,
-                tenant_id,
-                run_id,
-                golden.golden_id,
-                decision="updated_newer_event_time",
-                field_name="contact_and_routing",
-                old_ts=old_ts,
-                new_ts=new_ts,
-                reason="incoming_utc_event_time_is_newer",
-            )
-        elif old_ts is not None and (new_ts is None or new_ts < old_ts):
-            _audit(
-                db,
-                tenant_id,
-                run_id,
-                golden.golden_id,
-                decision="kept_newer_event_time",
-                field_name="contact_and_routing",
-                old_ts=old_ts,
-                new_ts=new_ts,
-                reason="existing_utc_event_time_is_newer",
-            )
+    if cmp > 0:
+        golden.record_updated_at = new_rec_ts
+        golden.last_schema_version = rec["schema_version"]
+        golden.care_manager = rec["care_manager"]
+        golden.preferred_language = rec["preferred_language"]
+        golden.phone = rec["phone"] or golden.phone
+        golden.display_phone = rec["display_phone"] or golden.display_phone
+        if rec["has_channel_prefs"]:
+            golden.contact_phone = rec["contact_phone"]
+            golden.contact_sms = rec["contact_sms"]
+            flags.discard("v2_channel_flags_missing")
+        if not is_cross_key:
+            golden.first_name = rec["first_name"]
+            golden.last_name = rec["last_name"]
+            golden.norm_first_name = rec["norm_first_name"]
+            golden.norm_last_name = rec["norm_last_name"]
+            golden.birth_year = rec["birth_year"]
+            golden.open_gaps_json = rec["open_gaps"]
+            golden.risk_score = rec["risk_score"]
         else:
-            if is_cross_key:
-                gld_canon = is_canonical_first_name(golden.first_name)
-                inc_canon = is_canonical_first_name(rec["first_name"])
-                pick_incoming = (inc_canon and not gld_canon) or (
-                    inc_canon == gld_canon and rec["member_key"] == golden.canonical_member_key
-                )
-                if pick_incoming and golden.care_manager != rec["care_manager"]:
-                    golden.care_manager = rec["care_manager"]
-                    _audit(
-                        db,
-                        tenant_id,
-                        run_id,
-                        golden.golden_id,
-                        decision="tie_break_care_manager",
-                        field_name="care_manager",
-                        reason="equal_event_time_deterministic_tie_break",
-                    )
-            else:
+            golden.open_gaps_json = sorted(set(golden.open_gaps_json or []) | set(rec["open_gaps"]))
+            golden.risk_score = max(float(golden.risk_score), float(rec["risk_score"]))
+        _audit(
+            db,
+            tenant_id,
+            run_id,
+            golden.golden_id,
+            decision="updated_newer_record_time",
+            field_name="record_fields",
+            old_ts=old_rec_ts,
+            new_ts=new_rec_ts,
+            reason=f"incoming_v{rec['schema_version']}_record_time_is_newer",
+        )
+    elif cmp < 0:
+        if "v2_channel_flags_missing" in flags and rec["has_channel_prefs"]:
+            golden.contact_phone = rec["contact_phone"]
+            golden.contact_sms = rec["contact_sms"]
+            flags.discard("v2_channel_flags_missing")
+        if is_cross_key:
+            golden.open_gaps_json = sorted(set(golden.open_gaps_json or []) | set(rec["open_gaps"]))
+            golden.risk_score = max(float(golden.risk_score), float(rec["risk_score"]))
+        _audit(
+            db,
+            tenant_id,
+            run_id,
+            golden.golden_id,
+            decision="kept_newer_record_time",
+            field_name="record_fields",
+            old_ts=old_rec_ts,
+            new_ts=new_rec_ts,
+            reason="existing_record_time_is_newer",
+        )
+    else:
+        # Equal freshness: deterministic order-independent tie-break for cross-key; update for same-key.
+        if is_cross_key:
+            gld_canon = is_canonical_first_name(golden.first_name)
+            inc_canon = is_canonical_first_name(rec["first_name"])
+            pick_incoming = (inc_canon and not gld_canon) or (
+                inc_canon == gld_canon and rec["member_key"] == golden.canonical_member_key
+            )
+            if pick_incoming and golden.care_manager != rec["care_manager"]:
                 golden.care_manager = rec["care_manager"]
-                if rec["contact_phone"] is not None:
-                    golden.contact_phone = bool(rec["contact_phone"])
-                    golden.contact_sms = bool(rec["contact_sms"])
-                    flags.discard("v2_channel_flags_missing")
-                golden.preferred_language = rec["preferred_language"]
-                golden.phone = rec["phone"] or golden.phone
-                golden.display_phone = rec["display_phone"] or golden.display_phone
-                if rec["last_contact_outcome"] is not None:
-                    golden.last_contact_outcome = rec["last_contact_outcome"]
                 _audit(
                     db,
                     tenant_id,
                     run_id,
                     golden.golden_id,
-                    decision="updated_same_key_equal_ts",
-                    field_name="record",
-                    old_ts=old_ts,
-                    new_ts=new_ts,
-                    reason="same_member_key_updated_without_newer_ts",
+                    decision="tie_break_care_manager",
+                    field_name="care_manager",
+                    reason="equal_event_time_deterministic_tie_break",
                 )
-
-        if is_cross_key:
             golden.open_gaps_json = sorted(set(golden.open_gaps_json or []) | set(rec["open_gaps"]))
             golden.risk_score = max(float(golden.risk_score), float(rec["risk_score"]))
-        elif new_ts is not None and (old_ts is None or new_ts >= old_ts):
+        else:
+            golden.care_manager = rec["care_manager"]
+            golden.preferred_language = rec["preferred_language"]
+            golden.phone = rec["phone"] or golden.phone
+            golden.display_phone = rec["display_phone"] or golden.display_phone
+            if rec["has_channel_prefs"]:
+                golden.contact_phone = rec["contact_phone"]
+                golden.contact_sms = rec["contact_sms"]
+                flags.discard("v2_channel_flags_missing")
             golden.open_gaps_json = rec["open_gaps"]
             golden.risk_score = rec["risk_score"]
-        elif old_ts is None and new_ts is None:
-            golden.open_gaps_json = rec["open_gaps"]
-            golden.risk_score = rec["risk_score"]
+            if rec["last_contact_outcome"] is not None and new_contact_ts == old_contact_ts:
+                golden.last_contact_outcome = rec["last_contact_outcome"]
+            _audit(
+                db,
+                tenant_id,
+                run_id,
+                golden.golden_id,
+                decision="updated_same_key_equal_ts",
+                field_name="record",
+                old_ts=old_rec_ts,
+                new_ts=new_rec_ts,
+                reason="same_member_key_updated_without_newer_ts",
+            )
 
     if rec["snapshot_date"] and (
         not golden.snapshot_date or rec["snapshot_date"] > golden.snapshot_date
@@ -553,20 +567,21 @@ def _find_blocking_match(
     raw_item: dict[str, Any],
 ) -> tuple[GoldenMember | None, str]:
     settings = get_settings()
-    if not rec["phone"] or rec["sex"] == "U":
+    if not rec["phone"]:
         return None, ""
 
-    candidates = db.execute(
-        select(GoldenMember).where(
-            GoldenMember.tenant_id == tenant_id,
-            GoldenMember.norm_last_name == rec["norm_last_name"],
-            GoldenMember.birth_year == rec["birth_year"],
-            GoldenMember.sex == rec["sex"],
-            GoldenMember.phone == rec["phone"],
-        )
-    ).scalars().all()
+    stmt = select(GoldenMember).where(
+        GoldenMember.tenant_id == tenant_id,
+        GoldenMember.norm_last_name == rec["norm_last_name"],
+        GoldenMember.birth_year == rec["birth_year"],
+        GoldenMember.phone == rec["phone"],
+    )
+    candidates = db.execute(stmt).scalars().all()
 
     for candidate in candidates:
+        # When both records carry a known sex, require sex to match to avoid false merges.
+        if rec["sex"] != "U" and candidate.sex != "U" and rec["sex"] != candidate.sex:
+            continue
         disposition, similarity, reason = are_first_names_equivalent(
             rec["norm_first_name"],
             candidate.norm_first_name,
@@ -592,23 +607,26 @@ def ingest_members_payload(
     db: Session,
     tenant_id: str,
     payload: dict[str, Any],
-    source_name: str = "orchard_members_api",
+    source_name: str | None = None,
 ) -> IngestRun:
     settings = get_settings()
     ensure_tenant(db, tenant_id)
-    schema_version, raw_items, snapshot_date, generated_at_utc = detect_member_payload_version(
-        payload, default_snapshot_date=settings.default_snapshot_date
-    )
-    if schema_version == "1" and not settings.accept_schema_v1:
-        raise PermissionError("Schema v1 ingestion is disabled after cutover")
-    if schema_version == "2" and not settings.accept_schema_v2:
-        raise PermissionError("Schema v2 ingestion is currently disabled (rollback active)")
+    schema_version, raw_items, detected_snapshot = detect_payload_version(payload)
 
+    if schema_version == "2" and not is_v2_enabled(tenant_id):
+        raise PermissionError("v2 ingestion is currently disabled via rollback switch")
+
+    resolved_source = source_name or (
+        "orchard_members_v2_api" if schema_version == "2" else "orchard_members_api"
+    )
     run_id = f"RUN-{uuid.uuid4().hex[:10].upper()}"
+    snapshot_date = detected_snapshot or settings.default_snapshot_date
+    generated_at_utc = parse_iso_utc(payload.get("generated_at")) if payload.get("generated_at") else None
+
     run = IngestRun(
         run_id=run_id,
         tenant_id=tenant_id,
-        source_name=source_name,
+        source_name=resolved_source,
         kind="members",
         schema_version=schema_version,
         snapshot_date=snapshot_date,
@@ -617,6 +635,13 @@ def ingest_members_payload(
     db.add(run)
     db.flush()
 
+    metrics.inc(
+        "brightwater_ingest_received_total",
+        value=len(raw_items),
+        tenant_id=tenant_id,
+        schema_version=schema_version,
+    )
+
     now_utc = utcnow()
     for raw_item in raw_items:
         if not isinstance(raw_item, dict):
@@ -624,58 +649,52 @@ def ingest_members_payload(
                 db,
                 tenant_id,
                 run_id,
-                source_name,
+                resolved_source,
                 reason="non_object_record",
-                detail="Expected JSON object in data/records array",
+                detail="Expected JSON object in records array",
                 payload={"value": str(raw_item)},
             ):
                 run.quarantined_count += 1
             continue
 
+        item_version = (
+            "2"
+            if (schema_version == "2" or "member_id" in raw_item or str(raw_item.get("schema_version")) == "2")
+            else "1"
+        )
         try:
-            if schema_version == "2":
-                validated = MemberRecordV2In.model_validate(raw_item).model_dump()
-                rec = normalize_member_v2_record(
-                    validated,
-                    snapshot_date=snapshot_date,
-                    generated_at_utc=generated_at_utc,
-                    now_utc=now_utc,
-                )
+            if item_version == "2":
+                validated_v2 = MemberRecordV2In.model_validate(raw_item).model_dump()
+                validated = adapt_v2_to_canonical_input(validated_v2)
             else:
                 validated = MemberRecordIn.model_validate(raw_item).model_dump()
-                rec = normalize_member_record(
-                    validated, snapshot_date=snapshot_date, now_utc=now_utc
-                )
-        except (ValidationError, ValueError) as exc:
-            if isinstance(exc, ValidationError):
-                err_fields = sorted({str(e.get("loc", ("unknown",))[0]) for e in exc.errors()})
-                detail = f"Invalid v{schema_version} fields: {','.join(err_fields)}"
-            else:
-                detail = str(exc)
+        except ValidationError as exc:
+            err_fields = sorted({str(e.get("loc", ("unknown",))[0]) for e in exc.errors()})
             if _record_dlq(
                 db,
                 tenant_id,
                 run_id,
-                source_name,
-                reason="schema_validation_error",
-                detail=detail,
+                resolved_source,
+                reason=f"schema_validation_error_v{item_version}",
+                detail=f"Invalid fields: {','.join(err_fields)}",
                 payload=raw_item,
             ):
                 run.quarantined_count += 1
             continue
 
-        metrics.inc(
-            "brightwater_ingest_received_total",
-            tenant_id=tenant_id,
-            kind="members",
-            schema_version=schema_version,
+        rec = normalize_member_record(
+            validated,
+            snapshot_date=snapshot_date,
+            now_utc=now_utc,
+            schema_version=item_version,
+            generated_at_utc=generated_at_utc,
         )
 
         # Idempotency gate: exact normalized replay is a strict no-op.
         existing_raw = db.execute(
             select(RawEvent.id).where(
                 RawEvent.tenant_id == tenant_id,
-                RawEvent.source_name == source_name,
+                RawEvent.source_name == resolved_source,
                 RawEvent.member_key == rec["member_key"],
                 RawEvent.content_hash == rec["content_hash"],
             )
@@ -685,8 +704,7 @@ def ingest_members_payload(
             metrics.inc(
                 "brightwater_ingest_replayed_total",
                 tenant_id=tenant_id,
-                kind="members",
-                schema_version=schema_version,
+                schema_version=item_version,
             )
             continue
 
@@ -695,7 +713,7 @@ def ingest_members_payload(
                 db,
                 tenant_id,
                 run_id,
-                source_name,
+                resolved_source,
                 reason="future_last_contact_at",
                 detail=f"last_contact_at exceeds snapshot_date={snapshot_date}",
                 payload={
@@ -710,7 +728,7 @@ def ingest_members_payload(
                 db,
                 tenant_id,
                 run_id,
-                source_name,
+                resolved_source,
                 reason="invalid_last_contact_at",
                 detail="Unparseable ISO-8601 timestamp",
                 payload={
@@ -724,11 +742,11 @@ def ingest_members_payload(
             RawEvent(
                 tenant_id=tenant_id,
                 run_id=run_id,
-                source_name=source_name,
-                schema_version=schema_version,
+                source_name=resolved_source,
+                schema_version=item_version,
                 member_key=rec["member_key"],
                 content_hash=rec["content_hash"],
-                event_time_utc=rec["event_time_utc"],
+                event_time_utc=rec["record_updated_at"] or rec["event_time_utc"],
                 payload_json=raw_item,
             )
         )
@@ -745,17 +763,18 @@ def ingest_members_payload(
         if alias is not None:
             golden = db.get(GoldenMember, alias.golden_id)
             assert golden is not None
-            _apply_merge(db, tenant_id, run_id, golden, rec, is_cross_key=False, match_reason="exact_key")
+            _apply_merge(
+                db, tenant_id, run_id, golden, rec, is_cross_key=False, match_reason="exact_key"
+            )
             run.updated_count += 1
             metrics.inc(
                 "brightwater_ingest_updated_total",
                 tenant_id=tenant_id,
-                kind="members",
-                schema_version=schema_version,
+                schema_version=item_version,
             )
         else:
             matched_golden, match_reason = _find_blocking_match(
-                db, tenant_id, run_id, source_name, rec, raw_item
+                db, tenant_id, run_id, resolved_source, rec, raw_item
             )
             if matched_golden is not None:
                 _apply_merge(
@@ -771,8 +790,7 @@ def ingest_members_payload(
                 metrics.inc(
                     "brightwater_ingest_merged_total",
                     tenant_id=tenant_id,
-                    kind="members",
-                    schema_version=schema_version,
+                    schema_version=item_version,
                 )
             else:
                 _create_golden(db, tenant_id, run_id, rec)
@@ -780,8 +798,7 @@ def ingest_members_payload(
                 metrics.inc(
                     "brightwater_ingest_inserted_total",
                     tenant_id=tenant_id,
-                    kind="members",
-                    schema_version=schema_version,
+                    schema_version=item_version,
                 )
         db.flush()
 
@@ -795,7 +812,7 @@ def ingest_members_payload(
         event="members_ingest_completed",
         tenant_id=tenant_id,
         run_id=run_id,
-        source_name=source_name,
+        source_name=resolved_source,
         schema_version=schema_version,
         received=run.received_count,
         inserted=run.inserted_count,
@@ -805,6 +822,147 @@ def ingest_members_payload(
         quarantined=run.quarantined_count,
     )
     return run
+
+
+def rollback_v2_to_v1(
+    db: Session,
+    tenant_id: str,
+    disable_v2: bool = True,
+) -> dict[str, Any]:
+    """Rollback path: halt v2 ingestion and rebuild golden records strictly from immutable v1 raw_events."""
+    if disable_v2:
+        set_v2_enabled(tenant_id, False)
+
+    run_id = f"RBK-{uuid.uuid4().hex[:8].upper()}"
+    v1_rows = (
+        db.execute(
+            select(RawEvent)
+            .where(RawEvent.tenant_id == tenant_id, RawEvent.schema_version == "1")
+            .order_by(RawEvent.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    run_snapshots = {
+        r.run_id: r.snapshot_date
+        for r in db.execute(select(IngestRun).where(IngestRun.tenant_id == tenant_id)).scalars().all()
+    }
+    saved_outcomes = (
+        db.execute(
+            select(Outcome)
+            .where(Outcome.tenant_id == tenant_id)
+            .order_by(Outcome.contacted_at_utc.asc())
+        )
+        .scalars()
+        .all()
+    )
+
+    # Clear derived golden state & aliases for this tenant (keep immutable raw_events, claims, outcomes).
+    db.execute(delete(MemberAlias).where(MemberAlias.tenant_id == tenant_id))
+    db.execute(delete(GoldenMember).where(GoldenMember.tenant_id == tenant_id))
+    db.flush()
+
+    default_snap = get_settings().default_snapshot_date
+    now_utc = utcnow()
+
+    for raw in v1_rows:
+        snap = run_snapshots.get(raw.run_id) or default_snap
+        validated = MemberRecordIn.model_validate(raw.payload_json).model_dump()
+        rec = normalize_member_record(validated, snapshot_date=snap, now_utc=now_utc, schema_version="1")
+        alias = db.execute(
+            select(MemberAlias).where(
+                MemberAlias.tenant_id == tenant_id,
+                MemberAlias.source_member_key == rec["member_key"],
+            )
+        ).scalar_one_or_none()
+        if alias is not None:
+            golden = db.get(GoldenMember, alias.golden_id)
+            assert golden is not None
+            _apply_merge(db, tenant_id, run_id, golden, rec, is_cross_key=False, match_reason="rollback_replay")
+        else:
+            matched, reason = _find_blocking_match(
+                db, tenant_id, run_id, raw.source_name, rec, raw.payload_json
+            )
+            if matched is not None:
+                _apply_merge(db, tenant_id, run_id, matched, rec, is_cross_key=True, match_reason=reason)
+            else:
+                _create_golden(db, tenant_id, run_id, rec)
+        db.flush()
+
+    # Re-link stored claims and re-apply persisted care-manager outcomes.
+    claims = db.execute(select(Claim).where(Claim.tenant_id == tenant_id)).scalars().all()
+    for c in claims:
+        alias = db.execute(
+            select(MemberAlias).where(
+                MemberAlias.tenant_id == tenant_id,
+                MemberAlias.source_member_key == c.member_key,
+            )
+        ).scalar_one_or_none()
+        c.golden_id = alias.golden_id if alias else None
+
+    for o in saved_outcomes:
+        alias = db.execute(
+            select(MemberAlias).where(
+                MemberAlias.tenant_id == tenant_id,
+                MemberAlias.source_member_key == o.member_key,
+            )
+        ).scalar_one_or_none()
+        if alias is None:
+            continue
+        o.golden_id = alias.golden_id
+        golden = db.get(GoldenMember, alias.golden_id)
+        if golden is None:
+            continue
+        if o.outcome in ("opt_out", "do_not_contact"):
+            golden.do_not_contact = True
+        old_ts = ensure_utc(golden.event_time_utc)
+        out_ts = ensure_utc(o.contacted_at_utc)
+        if out_ts is not None and (old_ts is None or out_ts > old_ts):
+            golden.last_contact_at = out_ts
+            golden.event_time_utc = out_ts
+            golden.last_contact_outcome = o.outcome
+        _refresh_golden_derived(golden)
+
+    rebuilt_count = (
+        db.scalar(select(func.count(GoldenMember.golden_id)).where(GoldenMember.tenant_id == tenant_id))
+        or 0
+    )
+    callable_count = (
+        db.scalar(
+            select(func.count(GoldenMember.golden_id)).where(
+                GoldenMember.tenant_id == tenant_id, GoldenMember.contactable.is_(True)
+            )
+        )
+        or 0
+    )
+    _audit(
+        db,
+        tenant_id,
+        run_id,
+        golden_id="TENANT_ROLLBACK",
+        decision="rollback_v2_to_v1",
+        reason=f"replayed_{len(v1_rows)}_v1_raw_events;v2_enabled={is_v2_enabled(tenant_id)}",
+    )
+    db.commit()
+
+    log_event(
+        logger,
+        logging.INFO,
+        "rollback_v2_completed",
+        event="rollback_v2_completed",
+        tenant_id=tenant_id,
+        run_id=run_id,
+        v1_events_replayed=len(v1_rows),
+        rebuilt_golden_count=rebuilt_count,
+    )
+    return {
+        "run_id": run_id,
+        "tenant_id": tenant_id,
+        "v2_ingest_enabled": is_v2_enabled(tenant_id),
+        "v1_events_replayed": len(v1_rows),
+        "golden_members": rebuilt_count,
+        "callable_members": callable_count,
+    }
 
 
 def ingest_claims_payload(
@@ -824,6 +982,7 @@ def ingest_claims_payload(
         tenant_id=tenant_id,
         source_name=source_name,
         kind="claims",
+        schema_version="1",
         received_count=len(raw_items),
     )
     db.add(run)
@@ -997,9 +1156,6 @@ def record_outcome(
         golden.last_contact_outcome = data.outcome
         if data.care_manager:
             golden.care_manager = data.care_manager.strip()
-        old_rec_ts = ensure_utc(golden.record_updated_at_utc)
-        if old_rec_ts is None or contacted_utc > old_rec_ts:
-            golden.record_updated_at_utc = contacted_utc
         flags = set(golden.data_flags_json or [])
         flags.discard("future_last_contact_at_quarantined")
         golden.data_flags_json = sorted(flags)
@@ -1105,8 +1261,8 @@ def serialize_golden(db: Session, golden: GoldenMember) -> GoldenMemberOut:
         priority_reasons=list(golden.priority_reasons_json or []),
         version=golden.version,
         snapshot_date=golden.snapshot_date,
-        record_updated_at=ensure_utc(golden.record_updated_at_utc),
-        last_schema_version=golden.last_schema_version or "1",
+        record_updated_at=ensure_utc(golden.record_updated_at),
+        last_schema_version=golden.last_schema_version,
         informational_claims=[
             {
                 "code": c.code,
@@ -1153,7 +1309,7 @@ def get_status_summary(db: Session) -> dict[str, Any]:
     for t in tenants:
         tid = t.tenant_id
         raw_total = db.scalar(select(func.count(RawEvent.id)).where(RawEvent.tenant_id == tid)) or 0
-        v1_raw_total = (
+        v1_events = (
             db.scalar(
                 select(func.count(RawEvent.id)).where(
                     RawEvent.tenant_id == tid, RawEvent.schema_version == "1"
@@ -1161,7 +1317,7 @@ def get_status_summary(db: Session) -> dict[str, Any]:
             )
             or 0
         )
-        v2_raw_total = (
+        v2_events = (
             db.scalar(
                 select(func.count(RawEvent.id)).where(
                     RawEvent.tenant_id == tid, RawEvent.schema_version == "2"
@@ -1217,9 +1373,10 @@ def get_status_summary(db: Session) -> dict[str, Any]:
             {
                 "tenant_id": tid,
                 "name": t.name,
+                "v2_ingest_enabled": is_v2_enabled(tid),
                 "raw_events": raw_total,
-                "v1_raw_events": v1_raw_total,
-                "v2_raw_events": v2_raw_total,
+                "v1_events": v1_events,
+                "v2_events": v2_events,
                 "golden_members": golden_total,
                 "callable_members": callable_total,
                 "dnc_suppressed": dnc_total,
@@ -1232,7 +1389,7 @@ def get_status_summary(db: Session) -> dict[str, Any]:
         )
 
     recent_runs = (
-        db.execute(select(IngestRun).order_by(IngestRun.started_at.desc()).limit(10))
+        db.execute(select(IngestRun).order_by(IngestRun.started_at.desc()).limit(12))
         .scalars()
         .all()
     )
@@ -1263,7 +1420,7 @@ def get_status_summary(db: Session) -> dict[str, Any]:
 def seed_default_data(
     db: Session,
     data_dir: Path | None = None,
-    include_v2: bool = False,
+    include_v2: bool | None = None,
 ) -> int:
     ensure_tenant(db, "brightwater", "Brightwater Community Health Plan")
     ensure_tenant(db, "demo-plan-b", "Demo Medicaid Plan B (Isolation Tenant)")
@@ -1301,7 +1458,10 @@ def seed_default_data(
                 source_name="orchard_claims_api",
             )
 
-    if include_v2 and get_settings().accept_schema_v2:
+    should_seed_v2 = (
+        include_v2 if include_v2 is not None else get_settings().auto_seed_v2_on_startup
+    )
+    if should_seed_v2 and is_v2_enabled("brightwater"):
         existing_v2 = (
             db.scalar(
                 select(func.count(RawEvent.id)).where(
@@ -1318,7 +1478,7 @@ def seed_default_data(
                 db,
                 tenant_id="brightwater",
                 payload=v2_payload,
-                source_name="orchard_members_api",
+                source_name="orchard_members_v2_api",
             )
 
     final_count = (
@@ -1338,128 +1498,3 @@ def seed_default_data(
         golden_count=final_count,
     )
     return final_count
-
-
-def rollback_v2_for_tenant(db: Session, tenant_id: str) -> dict[str, Any]:
-    """Rebuild golden records for a tenant using only schema v1 raw events and local outcomes."""
-    ensure_tenant(db, tenant_id)
-    run_id = f"RBK-{uuid.uuid4().hex[:10].upper()}"
-    settings = get_settings()
-
-    v1_rows = (
-        db.execute(
-            select(RawEvent, IngestRun.snapshot_date)
-            .join(IngestRun, RawEvent.run_id == IngestRun.run_id)
-            .where(RawEvent.tenant_id == tenant_id, RawEvent.schema_version == "1")
-            .order_by(RawEvent.id.asc())
-        )
-        .all()
-    )
-
-    db.execute(delete(MemberAlias).where(MemberAlias.tenant_id == tenant_id))
-    db.execute(delete(GoldenMember).where(GoldenMember.tenant_id == tenant_id))
-    db.flush()
-
-    replayed_v1 = 0
-    for raw_ev, snap_date in v1_rows:
-        validated = MemberRecordIn.model_validate(raw_ev.payload_json).model_dump()
-        rec = normalize_member_record(
-            validated,
-            snapshot_date=snap_date or settings.default_snapshot_date,
-            now_utc=raw_ev.ingested_at,
-        )
-        alias = db.execute(
-            select(MemberAlias).where(
-                MemberAlias.tenant_id == tenant_id,
-                MemberAlias.source_member_key == rec["member_key"],
-            )
-        ).scalar_one_or_none()
-        if alias is not None:
-            golden = db.get(GoldenMember, alias.golden_id)
-            assert golden is not None
-            _apply_merge(db, tenant_id, run_id, golden, rec, is_cross_key=False, match_reason="rollback_replay")
-        else:
-            matched_golden, match_reason = _find_blocking_match(
-                db, tenant_id, run_id, raw_ev.source_name, rec, raw_ev.payload_json
-            )
-            if matched_golden is not None:
-                _apply_merge(
-                    db, tenant_id, run_id, matched_golden, rec, is_cross_key=True, match_reason=match_reason
-                )
-            else:
-                _create_golden(db, tenant_id, run_id, rec)
-        replayed_v1 += 1
-        db.flush()
-
-    # Re-link existing claims and re-apply local outcomes on top of restored v1 golden state.
-    claims = db.execute(select(Claim).where(Claim.tenant_id == tenant_id)).scalars().all()
-    for claim in claims:
-        alias = db.execute(
-            select(MemberAlias).where(
-                MemberAlias.tenant_id == tenant_id,
-                MemberAlias.source_member_key == claim.member_key,
-            )
-        ).scalar_one_or_none()
-        claim.golden_id = alias.golden_id if alias else None
-
-    outcomes = (
-        db.execute(
-            select(Outcome)
-            .where(Outcome.tenant_id == tenant_id)
-            .order_by(Outcome.contacted_at_utc.asc())
-        )
-        .scalars()
-        .all()
-    )
-    reapplied_outcomes = 0
-    for out in outcomes:
-        alias = db.execute(
-            select(MemberAlias).where(
-                MemberAlias.tenant_id == tenant_id,
-                MemberAlias.source_member_key == out.member_key,
-            )
-        ).scalar_one_or_none()
-        if alias is None:
-            continue
-        golden = db.get(GoldenMember, alias.golden_id)
-        if golden is None:
-            continue
-        out.golden_id = golden.golden_id
-        if out.outcome in ("opt_out", "do_not_contact"):
-            golden.do_not_contact = True
-        contacted_utc = ensure_utc(out.contacted_at_utc)
-        old_ts = ensure_utc(golden.event_time_utc)
-        if contacted_utc is not None and (old_ts is None or contacted_utc > old_ts):
-            golden.last_contact_at = contacted_utc
-            golden.event_time_utc = contacted_utc
-            golden.last_contact_outcome = out.outcome
-            if out.care_manager:
-                golden.care_manager = out.care_manager.strip()
-        old_rec_ts = ensure_utc(golden.record_updated_at_utc)
-        if contacted_utc is not None and (old_rec_ts is None or contacted_utc > old_rec_ts):
-            golden.record_updated_at_utc = contacted_utc
-        _refresh_golden_derived(golden)
-        reapplied_outcomes += 1
-
-    golden_count = (
-        db.scalar(select(func.count(GoldenMember.golden_id)).where(GoldenMember.tenant_id == tenant_id))
-        or 0
-    )
-    db.commit()
-    log_event(
-        logger,
-        logging.INFO,
-        "v2_rollback_completed",
-        event="v2_rollback_completed",
-        tenant_id=tenant_id,
-        run_id=run_id,
-        replayed=replayed_v1,
-        golden_count=golden_count,
-    )
-    return {
-        "run_id": run_id,
-        "tenant_id": tenant_id,
-        "replayed_v1_events": replayed_v1,
-        "reapplied_outcomes": reapplied_outcomes,
-        "golden_members": golden_count,
-    }

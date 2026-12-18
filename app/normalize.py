@@ -54,6 +54,10 @@ NICKNAME_GROUPS: dict[str, str] = {
     "harold": "harold",
 }
 
+OUTCOME_ALIASES: dict[str, str] = {
+    "left_voicemail": "voicemail",
+}
+
 _NON_ALPHA_RE = re.compile(r"[^a-z]+")
 _NON_DIGIT_RE = re.compile(r"\D+")
 
@@ -83,41 +87,13 @@ def parse_iso_utc(raw: str | None) -> datetime | None:
 def snapshot_start_utc(snapshot_date: str | None) -> datetime | None:
     if not snapshot_date:
         return None
-    return datetime.fromisoformat(f"{snapshot_date.strip()}T00:00:00+00:00")
+    return datetime.fromisoformat(f"{snapshot_date.strip()[:10]}T00:00:00+00:00")
 
 
 def snapshot_end_utc(snapshot_date: str | None) -> datetime | None:
     if not snapshot_date:
         return None
-    return datetime.fromisoformat(f"{snapshot_date.strip()}T23:59:59.999999+00:00")
-
-
-def detect_member_payload_version(
-    payload: dict[str, Any],
-    default_snapshot_date: str,
-) -> tuple[str, list[Any], str | None, datetime | None]:
-    """Detect v1 vs v2 member export payload shape and extract records and cutoff."""
-    explicit_ver = str(payload.get("schema_version", "")).strip()
-    is_v2 = explicit_ver == "2" or ("records" in payload and "data" not in payload)
-    if is_v2:
-        raw_items = payload.get("records")
-        if raw_items is None and "data" in payload:
-            raw_items = payload.get("data")
-        if not isinstance(raw_items, list):
-            raise ValueError("v2 payload must include a 'records' array")
-        generated_at = parse_iso_utc(payload.get("generated_at"))
-        snapshot_date = (
-            generated_at.date().isoformat()
-            if generated_at is not None
-            else (payload.get("snapshot_date") or default_snapshot_date)
-        )
-        return "2", raw_items, snapshot_date, generated_at
-
-    raw_items = payload.get("data")
-    if not isinstance(raw_items, list):
-        raise ValueError("Payload must include a 'data' array")
-    snapshot_date = payload.get("snapshot_date") or default_snapshot_date
-    return "1", raw_items, snapshot_date, None
+    return datetime.fromisoformat(f"{snapshot_date.strip()[:10]}T23:59:59.999999+00:00")
 
 
 def normalize_name(value: str) -> str:
@@ -184,17 +160,83 @@ def normalize_gaps(gaps: list[str] | None) -> list[str]:
     return sorted({g.strip().upper() for g in gaps if isinstance(g, str) and g.strip()})
 
 
+def normalize_outcome(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return None
+    return OUTCOME_ALIASES.get(cleaned, cleaned)
+
+
 def compute_content_hash(payload: dict[str, Any]) -> str:
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def detect_payload_version(payload: dict[str, Any]) -> tuple[str, list[Any], str | None]:
+    """Detect v1 vs v2 envelope and return (schema_version, items, snapshot_date)."""
+    version_raw = payload.get("schema_version")
+    if str(version_raw or "").strip() == "2" or "records" in payload:
+        items = payload.get("records")
+        if items is None and "data" in payload:
+            items = payload.get("data")
+        if not isinstance(items, list):
+            raise ValueError("v2 payload must include a 'records' array")
+        gen = payload.get("generated_at")
+        snap = str(gen).strip()[:10] if gen else None
+        return "2", items, snap
+
+    items = payload.get("data")
+    if not isinstance(items, list):
+        raise ValueError("Payload must include a 'data' (v1) or 'records' (v2) array")
+    snap = payload.get("snapshot_date")
+    return "1", items, (str(snap).strip()[:10] if snap else None)
+
+
+def adapt_v2_to_canonical_input(validated_v2: dict[str, Any]) -> dict[str, Any]:
+    """Translate validated Orchard v2 payload into canonical internal input dict."""
+    consent_revoked = validated_v2["consent"]["outreach"] == "revoked"
+    open_gaps = [
+        g["measure"]
+        for g in (validated_v2.get("gaps") or [])
+        if str(g.get("status", "")).lower() == "open"
+    ]
+    last_contact = validated_v2.get("last_contact") or {}
+    return {
+        "member_key": validated_v2["member_id"],
+        "first_name": validated_v2["name"]["given"],
+        "last_name": validated_v2["name"]["family"],
+        "sex": validated_v2.get("sex") or "U",
+        "birth_year": validated_v2["birth_year"],
+        "preferred_language": validated_v2["contact"]["language"],
+        "phone": validated_v2["contact"]["phone"],
+        "care_manager": validated_v2["assignment"]["care_manager"],
+        "risk_score": validated_v2["risk"]["score"],
+        "open_gaps": open_gaps,
+        "last_contact_at": last_contact.get("at"),
+        "last_contact_outcome": last_contact.get("outcome"),
+        "contact_prefs": {
+            # v2 omits phone/sms channel flags; never assume permission from a missing flag.
+            "phone": False,
+            "sms": False,
+            "do_not_contact": consent_revoked,
+        },
+        "enrollment_status": validated_v2["enrollment"]["status"],
+        "record_updated_at": validated_v2.get("record_updated_at"),
+        "has_channel_prefs": False,
+        "schema_version": "2",
+    }
 
 
 def normalize_member_record(
     validated: dict[str, Any],
     snapshot_date: str | None,
     now_utc: datetime | None = None,
+    schema_version: str = "1",
+    generated_at_utc: datetime | None = None,
 ) -> dict[str, Any]:
-    """Normalize fields, convert offsets to UTC, and quarantine future event times."""
+    """Normalize v1 or adapted v2 fields, convert offsets to UTC, and guard future timestamps."""
     norm_gaps = normalize_gaps(validated.get("open_gaps"))
     norm_phone = normalize_phone(validated.get("phone"))
     raw_last_contact = validated.get("last_contact_at")
@@ -209,22 +251,44 @@ def normalize_member_record(
             parse_error = True
             parsed_dt = None
 
-    cutoff = snapshot_end_utc(snapshot_date) or (ensure_utc(now_utc) or datetime.now(timezone.utc))
+    cutoff = (
+        ensure_utc(generated_at_utc)
+        or snapshot_end_utc(snapshot_date)
+        or (ensure_utc(now_utc) or datetime.now(timezone.utc))
+    )
     if parsed_dt is not None and parsed_dt > cutoff:
         future_flag = True
 
     effective_dt = None if (future_flag or parse_error) else parsed_dt
-    ref_utc = ensure_utc(now_utc) or datetime.now(timezone.utc)
-    record_updated_at_utc = snapshot_start_utc(snapshot_date) or ref_utc
+
+    # Parse record_updated_at (explicit in v2; falls back to snapshot_date start in v1).
+    raw_rec_updated = validated.get("record_updated_at")
+    rec_updated_utc: datetime | None = None
+    rec_updated_future = False
+    if raw_rec_updated is not None:
+        try:
+            parsed_rec = parse_iso_utc(raw_rec_updated)
+            if parsed_rec is not None and parsed_rec > cutoff:
+                rec_updated_future = True
+            else:
+                rec_updated_utc = parsed_rec
+        except ValueError:
+            rec_updated_utc = None
+    if rec_updated_utc is None and not rec_updated_future:
+        rec_updated_utc = snapshot_start_utc(snapshot_date) or effective_dt
+
     prefs = validated["contact_prefs"]
+    has_channel_prefs = validated.get("has_channel_prefs", schema_version == "1")
+    norm_outcome = normalize_outcome(validated.get("last_contact_outcome"))
+
     norm_record = {
-        "schema_version": "1",
+        "schema_version": str(validated.get("schema_version") or schema_version),
         "member_key": validated["member_key"].strip().upper(),
         "first_name": validated["first_name"].strip(),
         "last_name": validated["last_name"].strip(),
         "norm_first_name": normalize_name(validated["first_name"]),
         "norm_last_name": normalize_name(validated["last_name"]),
-        "sex": validated["sex"].strip().upper(),
+        "sex": (validated.get("sex") or "U").strip().upper(),
         "birth_year": int(validated["birth_year"]),
         "preferred_language": validated["preferred_language"].strip().lower(),
         "phone": norm_phone,
@@ -233,24 +297,21 @@ def normalize_member_record(
         "risk_score": round(float(validated["risk_score"]), 4),
         "open_gaps": norm_gaps,
         "event_time_utc": effective_dt,
-        "record_updated_at_utc": record_updated_at_utc,
+        "record_updated_at": rec_updated_utc,
         "raw_last_contact_at": raw_last_contact,
-        "last_contact_outcome": (
-            validated["last_contact_outcome"].strip().lower()
-            if validated.get("last_contact_outcome")
-            else None
-        ),
+        "last_contact_outcome": norm_outcome,
         "contact_phone": bool(prefs["phone"]),
         "contact_sms": bool(prefs["sms"]),
         "do_not_contact": bool(prefs["do_not_contact"]),
+        "has_channel_prefs": bool(has_channel_prefs),
         "enrollment_status": validated["enrollment_status"].strip().lower(),
         "snapshot_date": snapshot_date,
         "future_timestamp_detected": future_flag,
         "timestamp_parse_error": parse_error,
-        "channel_flags_missing": False,
     }
 
     hash_basis = {
+        "schema_version": norm_record["schema_version"],
         "member_key": norm_record["member_key"],
         "first_name": norm_record["first_name"],
         "last_name": norm_record["last_name"],
@@ -262,110 +323,13 @@ def normalize_member_record(
         "risk_score": norm_record["risk_score"],
         "open_gaps": norm_record["open_gaps"],
         "last_contact_at_utc": effective_dt.isoformat() if effective_dt else None,
+        "record_updated_at_utc": rec_updated_utc.isoformat() if rec_updated_utc else None,
         "raw_last_contact_at": raw_last_contact if (future_flag or parse_error) else None,
         "last_contact_outcome": norm_record["last_contact_outcome"],
         "contact_phone": norm_record["contact_phone"],
         "contact_sms": norm_record["contact_sms"],
         "do_not_contact": norm_record["do_not_contact"],
         "enrollment_status": norm_record["enrollment_status"],
-    }
-    norm_record["content_hash"] = compute_content_hash(hash_basis)
-    return norm_record
-
-
-def normalize_member_v2_record(
-    validated: dict[str, Any],
-    snapshot_date: str | None,
-    generated_at_utc: datetime | None = None,
-    now_utc: datetime | None = None,
-) -> dict[str, Any]:
-    """Normalize Orchard v2 member records into the canonical internal merge shape."""
-    norm_gaps = sorted(
-        {
-            g["measure"].strip().upper()
-            for g in validated.get("gaps", [])
-            if g.get("status") == "open" and isinstance(g.get("measure"), str) and g["measure"].strip()
-        }
-    )
-    contact = validated["contact"]
-    norm_phone = normalize_phone(contact.get("phone"))
-    last_contact = validated.get("last_contact") or {}
-    raw_last_contact = last_contact.get("at")
-    parsed_dt: datetime | None = None
-    future_flag = False
-    parse_error = False
-
-    if raw_last_contact is not None:
-        try:
-            parsed_dt = parse_iso_utc(raw_last_contact)
-        except ValueError:
-            parse_error = True
-            parsed_dt = None
-
-    cutoff = (
-        ensure_utc(generated_at_utc)
-        or snapshot_end_utc(snapshot_date)
-        or ensure_utc(now_utc)
-        or datetime.now(timezone.utc)
-    )
-    if parsed_dt is not None and parsed_dt > cutoff:
-        future_flag = True
-    effective_dt = None if (future_flag or parse_error) else parsed_dt
-
-    record_updated_at_utc = parse_iso_utc(validated["record_updated_at"])
-    if record_updated_at_utc is None:
-        raise ValueError("record_updated_at is required for v2 records")
-
-    name = validated["name"]
-    outcome = last_contact.get("outcome")
-    do_not_contact = validated["consent"]["outreach"] == "revoked"
-    norm_record = {
-        "schema_version": "2",
-        "member_key": validated["member_id"].strip().upper(),
-        "first_name": name["given"].strip(),
-        "last_name": name["family"].strip(),
-        "norm_first_name": normalize_name(name["given"]),
-        "norm_last_name": normalize_name(name["family"]),
-        "sex": "U",
-        "birth_year": int(validated["birth_year"]),
-        "preferred_language": contact["language"].strip().lower(),
-        "phone": norm_phone,
-        "display_phone": (contact.get("phone") or "").strip(),
-        "care_manager": validated["assignment"]["care_manager"].strip(),
-        "risk_score": round(float(validated["risk"]["score"]), 4),
-        "open_gaps": norm_gaps,
-        "event_time_utc": effective_dt,
-        "record_updated_at_utc": record_updated_at_utc,
-        "raw_last_contact_at": raw_last_contact,
-        "last_contact_outcome": outcome.strip().lower() if outcome else None,
-        # v2 omits channel-level flags; None preserves existing v1 channels and defaults new records to False.
-        "contact_phone": None,
-        "contact_sms": None,
-        "do_not_contact": do_not_contact,
-        "enrollment_status": validated["enrollment"]["status"].strip().lower(),
-        "snapshot_date": snapshot_date,
-        "future_timestamp_detected": future_flag,
-        "timestamp_parse_error": parse_error,
-        "channel_flags_missing": True,
-    }
-
-    hash_basis = {
-        "schema_version": "2",
-        "member_key": norm_record["member_key"],
-        "first_name": norm_record["first_name"],
-        "last_name": norm_record["last_name"],
-        "birth_year": norm_record["birth_year"],
-        "preferred_language": norm_record["preferred_language"],
-        "phone": norm_record["phone"],
-        "care_manager": norm_record["care_manager"],
-        "risk_score": norm_record["risk_score"],
-        "open_gaps": norm_record["open_gaps"],
-        "last_contact_at_utc": effective_dt.isoformat() if effective_dt else None,
-        "raw_last_contact_at": raw_last_contact if (future_flag or parse_error) else None,
-        "last_contact_outcome": norm_record["last_contact_outcome"],
-        "do_not_contact": norm_record["do_not_contact"],
-        "enrollment_status": norm_record["enrollment_status"],
-        "record_updated_at_utc": record_updated_at_utc.isoformat(),
     }
     norm_record["content_hash"] = compute_content_hash(hash_basis)
     return norm_record
@@ -379,7 +343,6 @@ def normalize_claim_record(validated: dict[str, Any]) -> dict[str, Any]:
         "service_date": validated["service_date"].strip(),
         "received_date": validated["received_date"].strip(),
         "note": note,
-        # Informational claims (e.g., AWV, FLU, A1C-LAB) never auto-close CBP/COL-E gaps.
         "closes_care_gap": False,
     }
     record["content_hash"] = compute_content_hash(record)

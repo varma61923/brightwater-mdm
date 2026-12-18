@@ -13,6 +13,8 @@ services:
         value: "true"
       - key: AUTO_SEED_V2_ON_STARTUP
         value: "true"
+      - key: ENABLE_V2_INGEST
+        value: "true"
       - key: ALLOW_DEMO_KEYS
         value: "true"
       - key: DEFAULT_SNAPSHOT_DATE

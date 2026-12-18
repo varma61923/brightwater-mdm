@@ -31,18 +31,13 @@ def _load_api_keys() -> dict[str, str]:
     return {}
 
 
-def _default_database_url() -> str:
-    env_url = os.getenv("DATABASE_URL") or os.getenv("POSTGRES_URL")
-    if env_url:
-        return normalize_database_url(env_url)
-    if os.getenv("VERCEL"):
-        return "sqlite:////tmp/brightwater.db"
-    return "sqlite:///./brightwater.db"
-
-
 @dataclass(frozen=True)
 class Settings:
-    database_url: str = field(default_factory=_default_database_url)
+    database_url: str = field(
+        default_factory=lambda: normalize_database_url(
+            os.getenv("DATABASE_URL", "sqlite:///./brightwater.db")
+        )
+    )
     default_snapshot_date: str = field(
         default_factory=lambda: os.getenv("DEFAULT_SNAPSHOT_DATE", "2026-12-10")
     )
@@ -54,19 +49,15 @@ class Settings:
         default_factory=lambda: os.getenv("AUTO_SEED_V2_ON_STARTUP", "true").lower()
         in ("1", "true", "yes")
     )
+    enable_v2_ingest: bool = field(
+        default_factory=lambda: os.getenv("ENABLE_V2_INGEST", "true").lower()
+        in ("1", "true", "yes")
+    )
     fuzzy_auto_merge_threshold: float = field(
         default_factory=lambda: float(os.getenv("FUZZY_AUTO_MERGE_THRESHOLD", "0.90"))
     )
     fuzzy_review_threshold: float = field(
         default_factory=lambda: float(os.getenv("FUZZY_REVIEW_THRESHOLD", "0.75"))
-    )
-    accept_schema_v1: bool = field(
-        default_factory=lambda: os.getenv("ACCEPT_SCHEMA_V1", "true").lower()
-        in ("1", "true", "yes")
-    )
-    accept_schema_v2: bool = field(
-        default_factory=lambda: os.getenv("ACCEPT_SCHEMA_V2", "true").lower()
-        in ("1", "true", "yes")
     )
     tenant_api_keys: dict[str, str] = field(default_factory=_load_api_keys)
     service_version: str = "1.1.0"
