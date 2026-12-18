@@ -1,0 +1,70 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: brightwater-mdm
+  labels:
+    app: brightwater-mdm
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: brightwater-mdm
+  template:
+    metadata:
+      labels:
+        app: brightwater-mdm
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+      containers:
+        - name: api
+          image: ghcr.io/your-org/brightwater-mdm:latest
+          ports:
+            - containerPort: 8000
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: brightwater-secrets
+                  key: database-url
+            - name: TENANT_API_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: brightwater-secrets
+                  key: tenant-api-keys
+            - name: ALLOW_DEMO_KEYS
+              value: "false"
+            - name: AUTO_SEED_ON_STARTUP
+              value: "false"
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: brightwater-mdm
+spec:
+  selector:
+    app: brightwater-mdm
+  ports:
+    - port: 80
+      targetPort: 8000
+  type: ClusterIP
