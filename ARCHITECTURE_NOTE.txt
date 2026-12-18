@@ -1,0 +1,9 @@
+To scale from 115 sample rows to 5M records per tenant across ~120 feeds within a 15-minute freshness window and <200 ms p95 lookups (~21 care managers, ~546 calls/day), decouple ingestion from merging with an async queue.
+
+Ingestion & Queue: Stateless connectors pull paginated vendor exports (honoring HTTP 429 Retry-After) and internal feeds every 5 minutes, landing raw payloads in immutable object storage (S3/GCS) and publishing lightweight messages (tenant_id, source, member_key, event_time_utc, s3_key, content_hash) to a partitioned queue (SQS/Kafka keyed by tenant_id:member_key) to preserve per-member ordering while scaling horizontally.
+
+Async Consumer, Retries & Backpressure: Worker pools batch-read messages, run UTC normalization, nickname/blocking dedupe, and idempotent event-time upserts into PostgreSQL. Transient failures retry with exponential backoff and jitter (e.g., 5 attempts), then route poison messages to a DLQ with PHI-free alerting. Backpressure uses bounded prefetch, worker concurrency capped to PgBouncer pool size, queue-depth autoscaling, and pausing low-priority bulk re-exports when oldest-message age nears 10 minutes or DB write latency spikes.
+
+Serving & Isolation: Reads hit a pooled PostgreSQL replica with partial composite indexes on (tenant_id, contactable, care_manager, priority_score DESC). Row-level security reinforces app-layer tenant scoping.
+
+What PostgreSQL Gives Up: Compared with DynamoDB, Cassandra, or distributed lakehouses, single-primary PostgreSQL trades away effortless multi-region active-active writes, elastic write sharding past tens of thousands of upserts/sec, and cheap multi-year OLAP scans over raw claim history. Add table partitioning, Citus/sharding, or Parquet/DuckDB analytics if volume grows 20–50x.
