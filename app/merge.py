@@ -1260,43 +1260,66 @@ def get_status_summary(db: Session) -> dict[str, Any]:
     }
 
 
-def seed_default_data(db: Session, data_dir: Path | None = None) -> int:
+def seed_default_data(
+    db: Session,
+    data_dir: Path | None = None,
+    include_v2: bool = False,
+) -> int:
     ensure_tenant(db, "brightwater", "Brightwater Community Health Plan")
     ensure_tenant(db, "demo-plan-b", "Demo Medicaid Plan B (Isolation Tenant)")
     db.commit()
 
-    existing = (
+    base = data_dir or Path(__file__).resolve().parent.parent / "data"
+    existing_v1 = (
         db.scalar(
-            select(func.count(GoldenMember.golden_id)).where(
-                GoldenMember.tenant_id == "brightwater"
+            select(func.count(RawEvent.id)).where(
+                RawEvent.tenant_id == "brightwater",
+                RawEvent.schema_version == "1",
             )
         )
         or 0
     )
-    if existing > 0:
-        return existing
+    if existing_v1 == 0:
+        for page_num in (1, 2, 3):
+            page_path = base / f"members_page_{page_num}.json"
+            if page_path.exists():
+                payload = json.loads(page_path.read_text(encoding="utf-8"))
+                ingest_members_payload(
+                    db,
+                    tenant_id="brightwater",
+                    payload=payload,
+                    source_name="orchard_members_api",
+                )
 
-    base = data_dir or Path(__file__).resolve().parent.parent / "data"
-    for page_num in (1, 2, 3):
-        page_path = base / f"members_page_{page_num}.json"
-        if page_path.exists():
-            payload = json.loads(page_path.read_text(encoding="utf-8"))
+        claims_path = base / "recent_claims.json"
+        if claims_path.exists():
+            claims_payload = json.loads(claims_path.read_text(encoding="utf-8"))
+            ingest_claims_payload(
+                db,
+                tenant_id="brightwater",
+                payload=claims_payload,
+                source_name="orchard_claims_api",
+            )
+
+    if include_v2 and get_settings().accept_schema_v2:
+        existing_v2 = (
+            db.scalar(
+                select(func.count(RawEvent.id)).where(
+                    RawEvent.tenant_id == "brightwater",
+                    RawEvent.schema_version == "2",
+                )
+            )
+            or 0
+        )
+        v2_path = base / "members_v2_overlap.json"
+        if existing_v2 == 0 and v2_path.exists():
+            v2_payload = json.loads(v2_path.read_text(encoding="utf-8"))
             ingest_members_payload(
                 db,
                 tenant_id="brightwater",
-                payload=payload,
+                payload=v2_payload,
                 source_name="orchard_members_api",
             )
-
-    claims_path = base / "recent_claims.json"
-    if claims_path.exists():
-        claims_payload = json.loads(claims_path.read_text(encoding="utf-8"))
-        ingest_claims_payload(
-            db,
-            tenant_id="brightwater",
-            payload=claims_payload,
-            source_name="orchard_claims_api",
-        )
 
     final_count = (
         db.scalar(

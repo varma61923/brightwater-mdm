@@ -427,3 +427,10 @@ def test_v2_sticky_dnc_and_out_of_order_and_rollback(client):
     assert restored_659317["first_name"] == "Nadine"
     assert restored_659317["contact_prefs"]["do_not_contact"] is False
     assert restored_659317["contactable"] is True
+
+
+def test_seed_with_v2_overlap_is_idempotent(db_session):
+    assert seed_default_data(db_session, data_dir=DATA_DIR, include_v2=False) == 112
+    assert seed_default_data(db_session, data_dir=DATA_DIR, include_v2=True) == 113
+    # Second call must not re-ingest or alter counts
+    assert seed_default_data(db_session, data_dir=DATA_DIR, include_v2=True) == 113

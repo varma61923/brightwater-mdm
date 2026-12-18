@@ -35,9 +35,10 @@ logger = get_logger("brightwater.api")
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
-    if get_settings().auto_seed_on_startup:
+    settings = get_settings()
+    if settings.auto_seed_on_startup:
         with SessionLocal() as db:
-            seed_default_data(db)
+            seed_default_data(db, include_v2=settings.auto_seed_v2_on_startup)
     yield
 
 

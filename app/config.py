@@ -50,6 +50,10 @@ class Settings:
         default_factory=lambda: os.getenv("AUTO_SEED_ON_STARTUP", "true").lower()
         in ("1", "true", "yes")
     )
+    auto_seed_v2_on_startup: bool = field(
+        default_factory=lambda: os.getenv("AUTO_SEED_V2_ON_STARTUP", "true").lower()
+        in ("1", "true", "yes")
+    )
     fuzzy_auto_merge_threshold: float = field(
         default_factory=lambda: float(os.getenv("FUZZY_AUTO_MERGE_THRESHOLD", "0.90"))
     )
