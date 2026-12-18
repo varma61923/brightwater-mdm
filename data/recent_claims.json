@@ -1,0 +1,32 @@
+{
+ "data": [
+  {
+   "member_key": "SYN-M-412804",
+   "code": "AWV",
+   "service_date": "2026-10-23",
+   "received_date": "2026-12-06",
+   "note": "informational"
+  },
+  {
+   "member_key": "SYN-M-970633",
+   "code": "FLU",
+   "service_date": "2026-10-22",
+   "received_date": "2026-12-03",
+   "note": "informational"
+  },
+  {
+   "member_key": "SYN-M-844448",
+   "code": "A1C-LAB",
+   "service_date": "2026-11-01",
+   "received_date": "2026-11-25",
+   "note": "informational"
+  },
+  {
+   "member_key": "SYN-M-302672",
+   "code": "A1C-LAB",
+   "service_date": "2026-11-08",
+   "received_date": "2026-12-08",
+   "note": "informational"
+  }
+ ]
+}
