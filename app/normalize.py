@@ -80,10 +80,44 @@ def parse_iso_utc(raw: str | None) -> datetime | None:
     return ensure_utc(dt)
 
 
+def snapshot_start_utc(snapshot_date: str | None) -> datetime | None:
+    if not snapshot_date:
+        return None
+    return datetime.fromisoformat(f"{snapshot_date.strip()}T00:00:00+00:00")
+
+
 def snapshot_end_utc(snapshot_date: str | None) -> datetime | None:
     if not snapshot_date:
         return None
     return datetime.fromisoformat(f"{snapshot_date.strip()}T23:59:59.999999+00:00")
+
+
+def detect_member_payload_version(
+    payload: dict[str, Any],
+    default_snapshot_date: str,
+) -> tuple[str, list[Any], str | None, datetime | None]:
+    """Detect v1 vs v2 member export payload shape and extract records and cutoff."""
+    explicit_ver = str(payload.get("schema_version", "")).strip()
+    is_v2 = explicit_ver == "2" or ("records" in payload and "data" not in payload)
+    if is_v2:
+        raw_items = payload.get("records")
+        if raw_items is None and "data" in payload:
+            raw_items = payload.get("data")
+        if not isinstance(raw_items, list):
+            raise ValueError("v2 payload must include a 'records' array")
+        generated_at = parse_iso_utc(payload.get("generated_at"))
+        snapshot_date = (
+            generated_at.date().isoformat()
+            if generated_at is not None
+            else (payload.get("snapshot_date") or default_snapshot_date)
+        )
+        return "2", raw_items, snapshot_date, generated_at
+
+    raw_items = payload.get("data")
+    if not isinstance(raw_items, list):
+        raise ValueError("Payload must include a 'data' array")
+    snapshot_date = payload.get("snapshot_date") or default_snapshot_date
+    return "1", raw_items, snapshot_date, None
 
 
 def normalize_name(value: str) -> str:
@@ -180,8 +214,11 @@ def normalize_member_record(
         future_flag = True
 
     effective_dt = None if (future_flag or parse_error) else parsed_dt
+    ref_utc = ensure_utc(now_utc) or datetime.now(timezone.utc)
+    record_updated_at_utc = snapshot_start_utc(snapshot_date) or ref_utc
     prefs = validated["contact_prefs"]
     norm_record = {
+        "schema_version": "1",
         "member_key": validated["member_key"].strip().upper(),
         "first_name": validated["first_name"].strip(),
         "last_name": validated["last_name"].strip(),
@@ -196,6 +233,7 @@ def normalize_member_record(
         "risk_score": round(float(validated["risk_score"]), 4),
         "open_gaps": norm_gaps,
         "event_time_utc": effective_dt,
+        "record_updated_at_utc": record_updated_at_utc,
         "raw_last_contact_at": raw_last_contact,
         "last_contact_outcome": (
             validated["last_contact_outcome"].strip().lower()
@@ -209,6 +247,7 @@ def normalize_member_record(
         "snapshot_date": snapshot_date,
         "future_timestamp_detected": future_flag,
         "timestamp_parse_error": parse_error,
+        "channel_flags_missing": False,
     }
 
     hash_basis = {
@@ -229,6 +268,104 @@ def normalize_member_record(
         "contact_sms": norm_record["contact_sms"],
         "do_not_contact": norm_record["do_not_contact"],
         "enrollment_status": norm_record["enrollment_status"],
+    }
+    norm_record["content_hash"] = compute_content_hash(hash_basis)
+    return norm_record
+
+
+def normalize_member_v2_record(
+    validated: dict[str, Any],
+    snapshot_date: str | None,
+    generated_at_utc: datetime | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Normalize Orchard v2 member records into the canonical internal merge shape."""
+    norm_gaps = sorted(
+        {
+            g["measure"].strip().upper()
+            for g in validated.get("gaps", [])
+            if g.get("status") == "open" and isinstance(g.get("measure"), str) and g["measure"].strip()
+        }
+    )
+    contact = validated["contact"]
+    norm_phone = normalize_phone(contact.get("phone"))
+    last_contact = validated.get("last_contact") or {}
+    raw_last_contact = last_contact.get("at")
+    parsed_dt: datetime | None = None
+    future_flag = False
+    parse_error = False
+
+    if raw_last_contact is not None:
+        try:
+            parsed_dt = parse_iso_utc(raw_last_contact)
+        except ValueError:
+            parse_error = True
+            parsed_dt = None
+
+    cutoff = (
+        ensure_utc(generated_at_utc)
+        or snapshot_end_utc(snapshot_date)
+        or ensure_utc(now_utc)
+        or datetime.now(timezone.utc)
+    )
+    if parsed_dt is not None and parsed_dt > cutoff:
+        future_flag = True
+    effective_dt = None if (future_flag or parse_error) else parsed_dt
+
+    record_updated_at_utc = parse_iso_utc(validated["record_updated_at"])
+    if record_updated_at_utc is None:
+        raise ValueError("record_updated_at is required for v2 records")
+
+    name = validated["name"]
+    outcome = last_contact.get("outcome")
+    do_not_contact = validated["consent"]["outreach"] == "revoked"
+    norm_record = {
+        "schema_version": "2",
+        "member_key": validated["member_id"].strip().upper(),
+        "first_name": name["given"].strip(),
+        "last_name": name["family"].strip(),
+        "norm_first_name": normalize_name(name["given"]),
+        "norm_last_name": normalize_name(name["family"]),
+        "sex": "U",
+        "birth_year": int(validated["birth_year"]),
+        "preferred_language": contact["language"].strip().lower(),
+        "phone": norm_phone,
+        "display_phone": (contact.get("phone") or "").strip(),
+        "care_manager": validated["assignment"]["care_manager"].strip(),
+        "risk_score": round(float(validated["risk"]["score"]), 4),
+        "open_gaps": norm_gaps,
+        "event_time_utc": effective_dt,
+        "record_updated_at_utc": record_updated_at_utc,
+        "raw_last_contact_at": raw_last_contact,
+        "last_contact_outcome": outcome.strip().lower() if outcome else None,
+        # v2 omits channel-level flags; None preserves existing v1 channels and defaults new records to False.
+        "contact_phone": None,
+        "contact_sms": None,
+        "do_not_contact": do_not_contact,
+        "enrollment_status": validated["enrollment"]["status"].strip().lower(),
+        "snapshot_date": snapshot_date,
+        "future_timestamp_detected": future_flag,
+        "timestamp_parse_error": parse_error,
+        "channel_flags_missing": True,
+    }
+
+    hash_basis = {
+        "schema_version": "2",
+        "member_key": norm_record["member_key"],
+        "first_name": norm_record["first_name"],
+        "last_name": norm_record["last_name"],
+        "birth_year": norm_record["birth_year"],
+        "preferred_language": norm_record["preferred_language"],
+        "phone": norm_record["phone"],
+        "care_manager": norm_record["care_manager"],
+        "risk_score": norm_record["risk_score"],
+        "open_gaps": norm_record["open_gaps"],
+        "last_contact_at_utc": effective_dt.isoformat() if effective_dt else None,
+        "raw_last_contact_at": raw_last_contact if (future_flag or parse_error) else None,
+        "last_contact_outcome": norm_record["last_contact_outcome"],
+        "do_not_contact": norm_record["do_not_contact"],
+        "enrollment_status": norm_record["enrollment_status"],
+        "record_updated_at_utc": record_updated_at_utc.isoformat(),
     }
     norm_record["content_hash"] = compute_content_hash(hash_basis)
     return norm_record

@@ -14,6 +14,7 @@ _ALLOWED_LOG_FIELDS = frozenset(
         "tenant_id",
         "run_id",
         "source_name",
+        "schema_version",
         "method",
         "route",
         "status_code",

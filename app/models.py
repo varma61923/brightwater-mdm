@@ -40,6 +40,7 @@ class IngestRun(Base):
     tenant_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     source_name: Mapped[str] = mapped_column(String(128), nullable=False)
     kind: Mapped[str] = mapped_column(String(32), nullable=False)  # members | claims
+    schema_version: Mapped[str] = mapped_column(String(16), default="1")
     snapshot_date: Mapped[str | None] = mapped_column(String(16), nullable=True)
     received_count: Mapped[int] = mapped_column(Integer, default=0)
     inserted_count: Mapped[int] = mapped_column(Integer, default=0)
@@ -67,6 +68,7 @@ class RawEvent(Base):
     tenant_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     run_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     source_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    schema_version: Mapped[str] = mapped_column(String(16), index=True, default="1")
     member_key: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     event_time_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -116,6 +118,10 @@ class GoldenMember(Base):
     priority_score: Mapped[float] = mapped_column(Float, index=True, default=0.0)
     priority_reasons_json: Mapped[list] = mapped_column(JsonType, default=list)
     event_time_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    record_updated_at_utc: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_schema_version: Mapped[str] = mapped_column(String(16), default="1")
     version: Mapped[int] = mapped_column(Integer, default=1)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 

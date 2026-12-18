@@ -56,8 +56,16 @@ class Settings:
     fuzzy_review_threshold: float = field(
         default_factory=lambda: float(os.getenv("FUZZY_REVIEW_THRESHOLD", "0.75"))
     )
+    accept_schema_v1: bool = field(
+        default_factory=lambda: os.getenv("ACCEPT_SCHEMA_V1", "true").lower()
+        in ("1", "true", "yes")
+    )
+    accept_schema_v2: bool = field(
+        default_factory=lambda: os.getenv("ACCEPT_SCHEMA_V2", "true").lower()
+        in ("1", "true", "yes")
+    )
     tenant_api_keys: dict[str, str] = field(default_factory=_load_api_keys)
-    service_version: str = "1.0.0"
+    service_version: str = "1.1.0"
 
 
 @lru_cache
